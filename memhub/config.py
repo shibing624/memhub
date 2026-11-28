@@ -167,6 +167,10 @@ class Settings(BaseSettings):
     # Optional full serialization; default overlaps model I/O and validates scope CAS.
     write_serialize_per_user: bool = False
 
+    # Watchdog for one queued write: a hung model call fails retryably after this
+    # many seconds instead of stalling the whole write queue until restart.
+    write_job_timeout_seconds: float = 1800.0
+
     # Typed decision service. Default endpoint is the public TypeSafe System One API.
     jev_endpoint: str = "https://api.typesafe.ai/v1/systemone"
     jev_api_key: str = ""

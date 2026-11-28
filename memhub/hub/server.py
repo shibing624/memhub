@@ -578,6 +578,7 @@ def create_hub_app(
                 retry_base_seconds=queue_retry_seconds,
                 on_idle=digest if auto_digest else None,
                 idle_seconds=0,
+                job_timeout_seconds=core_client.settings.write_job_timeout_seconds,
             )
             app.state.queue = queue
             queue.start()
