@@ -413,3 +413,36 @@ def test_inline_turn_survives_an_unreachable_core(tmp_path: Path, monkeypatch) -
     state["down"] = False
     hook(hook_event_name="Stop", last_assistant_message="7 秒")
     assert [w["messages"][0]["content"] for w in written] == ["超时多少?"]
+
+
+async def test_stalled_write_fails_retryably_instead_of_hanging(tmp_path: Path) -> None:
+    # A model call that never returns used to hold the queue forever: every row
+    # behind it stayed pending until a restart. The watchdog turns it into an
+    # ordinary retryable failure.
+    release = asyncio.Event()
+
+    async def stuck(_p: dict) -> dict:
+        await release.wait()  # never released: the hung provider call
+        return {}
+
+    queue = HubWriteQueue(tmp_path / "hub.db", stuck, job_timeout_seconds=0.2)
+    queue.start()
+    queue.submit(
+        {
+            "content": "x",
+            "messages": [{"role": "user", "content": "y"}],
+            "session_id": "s",
+            "request_id": "stall",
+            "raw_only": False,
+        }
+    )
+    deadline = time.time() + 5
+    job = queue.get("stall")
+    while job["attempts"] == 0 and time.time() < deadline:
+        await asyncio.sleep(0.05)
+        job = queue.get("stall")
+    assert job["attempts"] == 1
+    assert job["status"] == "pending"  # retryable, not failed
+    assert job["error"].startswith("TimeoutError")
+    release.set()
+    await queue.close()

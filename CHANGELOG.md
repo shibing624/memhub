@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **修复单个写入卡死拖住整个 Hub 写队列**：`WriteQueue._run` 等待一次写入没有超时上限，模型调用挂住后队列里所有行一直 pending，只有重启进程才能解封。新增 `write_job_timeout_seconds`（默认 1800）看门狗，超时把写入转成普通的可重试失败。新增看门狗回归测试。
+- **coding 写入的 Jev 决策并发执行**：候选筛选按页逐个 await、MULTIPLE 展开按 draft 逐个 await，而 chat 路径（`agent/reconciler.py`）和 `reconcile_concurrency` 配置早已支持并发。筛选页与 MULTIPLE 展开互不依赖，改为 `asyncio.gather` 一起发出，并发度仍由 JevClient 自带的信号量（`reconcile_concurrency`，默认 4）约束，决策语义不变。新增两个并发回归测试。
 - **`memhub doctor` 输出精简**：`DSH capture` 只在监听失败时告警（健康或未启用不再占一行，状态仍可在 `memhub status` 查看）；健康时 `Detected hosts` 只显示接入数，不再列出全部宿主名，异常时仍列未接入名单；召回分桶只在有样本时分别报告，全无样本时收成一行 `Recall latency`。
 
 ## [0.2.5] — 2026-11-22

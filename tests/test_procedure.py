@@ -780,3 +780,69 @@ async def test_reconcile_keeps_a_long_session_file_list_out_of_the_judge_budget(
     assert all(len(d["files"]) == 8 for d in jev.calls[0]["state"]["drafts"])
     # The drafts themselves keep every path for the stored procedure.
     assert all(len(d.files) == 100 for d in drafts)
+
+
+class _ConcurrencyProbe(FakeJev):
+    """FakeJev that records how many evaluate calls overlap."""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.in_flight = 0
+        self.peak = 0
+
+    async def evaluate(self, *, state, questions):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        await asyncio.sleep(0.01)
+        try:
+            return await super().evaluate(state=state, questions=questions)
+        finally:
+            self.in_flight -= 1
+
+
+async def test_candidate_filter_pages_run_together():
+    from memhub.coding.types import CodingMemory
+
+    heads = [
+        CodingMemory(memory_id=f"h-{i}", user_id="u", task=f"t{i}") for i in range(6)
+    ]
+    draft = CodingMemoryDraft(task="t", solution="s")
+    def decide(*, state, questions):
+        # Screening questions get INCLUDE; target/action questions take FakeJev's default.
+        return {q: ("INCLUDE" if q.startswith("h-") else None) for q in questions}
+
+    probe = _ConcurrencyProbe(decide)
+    reconciler = CodingMemoryReconciler(jev=probe, candidate_limit=2)
+    ops = await reconciler.reconcile(
+        [draft], heads, source_messages=[{"role": "user", "content": "x"}]
+    )
+    assert probe.peak == 3  # 6 heads in pages of 2, screened together
+    assert len(ops) == 1
+
+
+async def test_multiple_expansions_run_together():
+    from memhub.coding.types import CodingMemory
+
+    heads = [CodingMemory(memory_id=i, user_id="u", task=i) for i in ("a", "b")]
+    drafts = [
+        CodingMemoryDraft(task="t1", solution="s1"),
+        CodingMemoryDraft(task="t2", solution="s2"),
+    ]
+
+    def decide(*, state, questions):
+        if any(k.endswith(":target") for k in questions):
+            return {k: "MULTIPLE" for k in questions}
+        if any(k.endswith(":action") for k in questions):
+            return {k: "ADD_OVERRIDE" for k in questions}
+        # Expansion: each draft includes exactly head "a".
+        return {q: ("INCLUDE" if q.endswith(":a") else "EXCLUDE") for q in questions}
+
+    probe = _ConcurrencyProbe(decide)
+    ops = await CodingMemoryReconciler(jev=probe).reconcile(
+        drafts, heads, source_messages=[{"role": "user", "content": "x"}]
+    )
+    assert probe.peak == 2  # both drafts' expansions asked together
+    assert [(op.action, op.update_type, op.target_memory_id) for op in ops] == [
+        ("ADD", "OVERRIDE", "a"),
+        ("ADD", "OVERRIDE", "a"),
+    ]

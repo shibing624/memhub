@@ -1,5 +1,6 @@
 """JEV owns source support, value, action and current target."""
 
+import asyncio
 import json
 from typing import Any
 
@@ -12,7 +13,7 @@ from memhub.coding.types import (
     CodingReconcileOp,
     version_boundary,
 )
-from memhub.providers.jev import DecisionProvider
+from memhub.providers.jev import DecisionProvider, JevAnswer
 
 _ACTIONS = {
     "ADD_SUPPLEMENT": "Independent learning or a distinct occurrence; append. Initial solution without a baseline belongs here.",
@@ -151,7 +152,7 @@ class CodingMemoryReconciler:
         boundaries = {version_boundary(d) for d in drafts}
         current = [m for m in current if version_boundary(by_id[m["memory_id"]]) in boundaries]
         if len(current) > self.candidate_limit:
-            selected: list[tuple[float, int, str]] = []
+            pages: list[tuple[int, list[dict[str, Any]]]] = []
             cursor = 0
             while cursor < len(current):
                 page = list(current[cursor : cursor + self.candidate_limit])
@@ -183,29 +184,41 @@ class CodingMemoryReconciler:
                         cursor += 1
                         continue
                     page = [slim]
-                answers = await evaluate_decisions(
-                    self.jev,
-                    state={
-                        "source": source_messages,
-                        "drafts": proposals,
-                        "current": page,
-                    },
-                    questions={
-                        m["memory_id"]: {
-                            "type": "choice",
-                            "instructions": (
-                                "Is this current head or its history potentially relevant "
-                                "to ANY draft as coverage, update or boundary baseline? "
-                                "Use INCLUDE when unsure; compare complete solutions."
-                            ),
-                            "criteria": {
-                                "INCLUDE": "Relevant",
-                                "EXCLUDE": "Clearly unrelated",
-                            },
-                        }
-                        for m in page
-                    },
+                pages.append((cursor, page))
+                cursor += len(page)
+            # Pages screen disjoint head ranges and do not read each other's
+            # answers, so they run together; the Jev client's own semaphore
+            # bounds how many are in flight at once.
+            page_answers = await asyncio.gather(
+                *(
+                    evaluate_decisions(
+                        self.jev,
+                        state={
+                            "source": source_messages,
+                            "drafts": proposals,
+                            "current": page,
+                        },
+                        questions={
+                            m["memory_id"]: {
+                                "type": "choice",
+                                "instructions": (
+                                    "Is this current head or its history potentially relevant "
+                                    "to ANY draft as coverage, update or boundary baseline? "
+                                    "Use INCLUDE when unsure; compare complete solutions."
+                                ),
+                                "criteria": {
+                                    "INCLUDE": "Relevant",
+                                    "EXCLUDE": "Clearly unrelated",
+                                },
+                            }
+                            for m in page
+                        },
+                    )
+                    for _, page in pages
                 )
+            )
+            selected: list[tuple[float, int, str]] = []
+            for (cursor, page), answers in zip(pages, page_answers):
                 for offset, m in enumerate(page):
                     ans = answers[m["memory_id"]]
                     if ans.choice == "INCLUDE":
@@ -216,7 +229,6 @@ class CodingMemoryReconciler:
                                 m["memory_id"],
                             )
                         )
-                cursor += len(page)
             ranked_ids = [
                 mid
                 for _, _, mid in sorted(selected, reverse=True)[: self.candidate_limit]
@@ -270,6 +282,42 @@ class CodingMemoryReconciler:
             heads, questions = build_target_questions(current)
             state = {"source": source_messages, "drafts": proposals, "current": current}
         answers = await evaluate_decisions(self.jev, state=state, questions=questions)
+        # MULTIPLE expansions are independent per draft; ask them together.
+        expansions = [
+            i
+            for i in range(len(drafts))
+            if heads[i] and answers[f"{i}:target"].choice == "MULTIPLE"
+        ]
+        picked_by_draft: dict[int, dict[str, JevAnswer]] = {}
+        if expansions:
+            picked_by_draft = dict(
+                zip(
+                    expansions,
+                    await asyncio.gather(
+                        *(
+                            evaluate_decisions(
+                                self.jev,
+                                state=state,
+                                questions={
+                                    f"{i}:{nid}": {
+                                        "type": "choice",
+                                        "instructions": (
+                                            f"Is current head {nid} required for draft {i}?"
+                                        ),
+                                        "criteria": {
+                                            "INCLUDE": "Required",
+                                            "EXCLUDE": "Unrelated",
+                                            "UNSURE": "Insufficient evidence",
+                                        },
+                                    }
+                                    for nid in heads[i]
+                                },
+                            )
+                            for i in expansions
+                        )
+                    ),
+                )
+            )
         chosen: dict[int, str | None] = {}
         for i in range(len(drafts)):
             if not heads[i]:
@@ -277,23 +325,7 @@ class CodingMemoryReconciler:
                 continue
             target = answers[f"{i}:target"].choice
             if target == "MULTIPLE":
-                include = {
-                    f"{i}:{nid}": {
-                        "type": "choice",
-                        "instructions": (
-                            f"Is current head {nid} required for draft {i}?"
-                        ),
-                        "criteria": {
-                            "INCLUDE": "Required",
-                            "EXCLUDE": "Unrelated",
-                            "UNSURE": "Insufficient evidence",
-                        },
-                    }
-                    for nid in heads[i]
-                }
-                picked = await evaluate_decisions(
-                    self.jev, state=state, questions=include
-                )
+                picked = picked_by_draft[i]
                 # Without MERGE, one procedure cannot retire multiple heads; an
                 # uncertain, zero-match or multi-head expansion keeps existing heads
                 # current and decides the draft as an independent version.
