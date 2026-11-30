@@ -18,6 +18,22 @@ from typing import Any
 
 _EXIT_CODE_RE = re.compile(r"(?m)^(?:Exit code|exit_code):\s*(-?\d+)\s*$")
 _MAX_TOOL_SIGNALS = 24
+# Agent-mechanics tools whose failures are transient edit/format retries rather
+# than durable environment, build, test, or runtime execution evidence.
+_TRANSIENT_MECHANICS_TOOLS: frozenset[str] = frozenset(
+    {
+        "apply_patch",
+        "edit_file",
+        "write_file",
+        "read_file",
+        "write_todos",
+        "todowrite",
+        "todo_write",
+        "grep",
+        "glob",
+        "ls",
+    }
+)
 
 PATH_KEYS: tuple[str, ...] = (
     "path",
@@ -248,6 +264,38 @@ def extract_tool_signals(
         # Preserve original seq numbers while bounding total stored entries.
         signals = [*signals[:6], *signals[-(_MAX_TOOL_SIGNALS - 6) :]]
     return signals
+
+
+def compact_tool_signals(signals: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Strip transport metadata and transient edit/read retries, keeping execution evidence."""
+    if not signals:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in signals:
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "tool")
+        if tool.strip().lower() in _TRANSIENT_MECHANICS_TOOLS:
+            continue
+        entry: dict[str, Any] = {
+            "seq": item.get("seq", len(out)),
+            "tool": tool,
+            "ok": bool(item.get("ok", True)),
+        }
+        target = _one_line_clip(item.get("target"), 120)
+        if target:
+            entry["target"] = target
+        exit_code = _int_or_none(item.get("exit_code"))
+        if exit_code is not None:
+            entry["exit_code"] = exit_code
+        if not entry["ok"]:
+            err = _one_line_clip(item.get("error"), 200)
+            if err:
+                entry["error"] = err
+        out.append(entry)
+    if len(out) > _MAX_TOOL_SIGNALS:
+        out = [*out[:6], *out[-(_MAX_TOOL_SIGNALS - 6) :]]
+    return out
 
 
 def _text(content: Any) -> str:

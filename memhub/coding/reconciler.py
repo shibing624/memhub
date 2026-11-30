@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from memhub.coding.judge import evaluate_decisions
-from memhub.coding.preproc import fit_dialogue
+from memhub.coding.preproc import compact_tool_signals, fit_dialogue
 from memhub.coding.types import (
     CodingDecisionError,
     CodingMemory,
@@ -66,7 +66,20 @@ def _max_question_chars(questions: dict[str, dict[str, Any]]) -> int:
     return max(_QUESTION_OVERHEAD, largest + 1_000)
 
 
-def _action_question(draft_idx: int, *, has_target: bool) -> dict:
+def _action_question(
+    draft_idx: int,
+    *,
+    has_target: bool,
+    has_tool_signals: bool = False,
+) -> dict:
+    signals_note = (
+        " state.tool_signals holds supplementary execution receipts (some hosts log "
+        "failures only and omit later passes): facts cited from tool_signals are valid "
+        "source evidence, and earlier failures do not invalidate a later passing outcome "
+        "or design summary in source."
+        if has_tool_signals
+        else ""
+    )
     if has_target:
         instructions = (
             f"Draft {draft_idx} already has one selected current head in the same version boundary. "
@@ -77,6 +90,7 @@ def _action_question(draft_idx: int, *, has_target: bool) -> dict:
             "INVALID if the draft invents facts. NEED_CONTEXT if a lossless version is unavailable. "
             "ADD_SUPPLEMENT when the draft only adds to the head (a complementary "
             "fragment, not a replacement): both stay current, the head is not retired."
+            f"{signals_note}"
         )
         keys = _WITH_TARGET
     else:
@@ -87,6 +101,7 @@ def _action_question(draft_idx: int, *, has_target: bool) -> dict:
             "ADD_TEMPORAL is a limited exception and does not link a baseline. "
             "RAW_ONLY keeps only the source. INVALID if the draft invents facts. "
             "NEED_CONTEXT if the evidence is insufficient."
+            f"{signals_note}"
         )
         keys = _WITHOUT_TARGET
     return {
@@ -111,9 +126,11 @@ class CodingMemoryReconciler:
         source_messages: list[dict],
         history_versions: dict[str, list[dict[str, Any]]] | None = None,
         max_state_chars: int = 60_000,
+        tool_signals: list[dict[str, Any]] | None = None,
     ) -> list[CodingReconcileOp]:
         if not source_messages:
             raise CodingDecisionError("coding reconciliation requires source evidence")
+        compact_signals = compact_tool_signals(tool_signals)
         histories = history_versions or {}
         current = []
         by_id: dict[str, CodingMemory] = {}
@@ -136,13 +153,26 @@ class CodingMemoryReconciler:
         proposals = [
             dict(d.to_dict(), id=i, files=d.files[:_JUDGE_FILES]) for i, d in enumerate(drafts)
         ]
-        if _size({"source": source_messages, "drafts": proposals}) > max_state_chars:
-            drafts_chars = _size({"source": [], "drafts": proposals})
-            if drafts_chars <= max_state_chars:
+
+        def make_state(
+            src: list[dict],
+            *,
+            curr: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            st: dict[str, Any] = {"source": src, "drafts": proposals}
+            if compact_signals:
+                st["tool_signals"] = compact_signals
+            if curr is not None:
+                st["current"] = curr
+            return st
+
+        if _size(make_state(source_messages)) > max_state_chars:
+            fixed_chars = _size(make_state([]))
+            if fixed_chars <= max_state_chars:
                 source_messages = fit_dialogue(
-                    source_messages, max(max_state_chars - drafts_chars, 0)
+                    source_messages, max(max_state_chars - fixed_chars, 0)
                 )
-        if _size({"source": source_messages, "drafts": proposals}) > max_state_chars:
+        if _size(make_state(source_messages)) > max_state_chars:
             raise CodingDecisionError(
                 "coding source and drafts exceed the Jev context budget"
             )
@@ -157,39 +187,18 @@ class CodingMemoryReconciler:
                 page = list(current[cursor : cursor + self.candidate_limit])
                 while (
                     len(page) > 1
-                    and _size(
-                        {"source": source_messages, "drafts": proposals, "current": page}
-                    )
-                    > max_state_chars
+                    and _size(make_state(source_messages, curr=page)) > max_state_chars
                 ):
                     page.pop()
-                if (
-                    _size(
-                        {"source": source_messages, "drafts": proposals, "current": page}
-                    )
-                    > max_state_chars
-                ):
+                if _size(make_state(source_messages, curr=page)) > max_state_chars:
                     slim = dict(page[0], history_versions=[])
-                    if (
-                        _size(
-                            {
-                                "source": source_messages,
-                                "drafts": proposals,
-                                "current": [slim],
-                            }
-                        )
-                        > max_state_chars
-                    ):
+                    if _size(make_state(source_messages, curr=[slim])) > max_state_chars:
                         cursor += 1
                         continue
                     page = [slim]
                 answers = await evaluate_decisions(
                     self.jev,
-                    state={
-                        "source": source_messages,
-                        "drafts": proposals,
-                        "current": page,
-                    },
+                    state=make_state(source_messages, curr=page),
                     questions={
                         m["memory_id"]: {
                             "type": "choice",
@@ -258,17 +267,21 @@ class CodingMemoryReconciler:
                         },
                     }
                 else:
-                    qs[f"{i}:action"] = _action_question(i, has_target=False)
+                    qs[f"{i}:action"] = _action_question(
+                        i,
+                        has_target=False,
+                        has_tool_signals=bool(compact_signals),
+                    )
             return per_draft, qs
 
         # Heads are newest first; the oldest are dropped until state + largest question fits.
         current = list(current)
         heads, questions = build_target_questions(current)
-        state = {"source": source_messages, "drafts": proposals, "current": current}
+        state = make_state(source_messages, curr=current)
         while current and _size(state, _max_question_chars(questions)) > max_state_chars:
             current.pop()
             heads, questions = build_target_questions(current)
-            state = {"source": source_messages, "drafts": proposals, "current": current}
+            state = make_state(source_messages, curr=current)
         answers = await evaluate_decisions(self.jev, state=state, questions=questions)
         chosen: dict[int, str | None] = {}
         for i in range(len(drafts)):
@@ -309,7 +322,11 @@ class CodingMemoryReconciler:
                 continue
             chosen[i] = None if target == "NONE" else target
         action_questions = {
-            f"{i}:action": _action_question(i, has_target=chosen[i] is not None)
+            f"{i}:action": _action_question(
+                i,
+                has_target=chosen[i] is not None,
+                has_tool_signals=bool(compact_signals),
+            )
             for i in range(len(drafts))
             if f"{i}:action" not in answers
         }

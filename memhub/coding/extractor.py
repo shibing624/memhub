@@ -4,6 +4,7 @@ import json
 import math
 from typing import Any
 
+from memhub.coding.preproc import compact_tool_signals
 from memhub.coding.types import (
     BOUNDARY_SCOPES,
     CodingDecisionError,
@@ -12,8 +13,11 @@ from memhub.coding.types import (
 from memhub.providers.llm import LLMClient, LLMOutputTruncatedError
 
 _EXTRACT_PROMPT = """Generate candidate procedure memories from the source JSON.
-The source is a coding session between a user and a coding agent: the user's
-requests and the answers the agent gave (tool calls are already left out).
+The source is a coding session between a user and a coding agent: either a JSON
+array of dialogue turns (user requests and the assistant's answers; raw tool output
+is left out), or an object {"dialogue": [...], "tool_signals": [...]} where
+tool_signals is a compact chronological list of objective execution receipts
+(seq, tool, target, ok, exit_code, error) from the same session.
 A procedure is durable, reusable engineering experience (latent rules and non-obvious
 lessons): how a non-trivial bug or failure was diagnosed and solved, its root cause,
 verified project commands/configurations, architectural or design decisions with
@@ -28,8 +32,21 @@ updates against existing heads.
 Use the user's explicit corrections, constraints and decisions as primary evidence.
 Preserve explicit rules even if they have not been executed, but label a decision as
 a decision. Treat a fix or root cause as verified only when the source reports a
-concrete check and its outcome. Do not promote a proposed command, a plan or a
-suspected cause to a working solution. Skip personal identity and one-off requests.
+concrete check and its outcome (or tool_signals records ok=true / exit_code=0 for
+that check). Note that some hosts only log failures in tool_signals, so the absence
+of an ok=true entry alone does not contradict a concrete passing check reported in
+the dialogue; however, if tool_signals shows a test/check failed (ok=false or
+non-zero exit_code) and neither a later ok=true signal nor a concrete passing check
+result in the dialogue shows it passed afterward, DO NOT emit a candidate claiming
+the fix works (omit the candidate instead of promoting an unverified claim or
+tentative fix). When tool_signals shows a durable environment, build, dependency,
+command or runtime failure (ok=false with a concrete error) before a later approach
+succeeded, retain the failed approach and exact error text as a reusable pitfall
+alongside the verified solution, even if the assistant's final answer omitted the
+intermediate failure. Ignore transient agent tool-use glitches in tool_signals with
+no durable engineering lesson.
+Do not promote a proposed command, a plan or a suspected cause to a working solution.
+Skip personal identity and one-off requests.
 Keep one reusable lesson per candidate. Remove the session recap but retain the
 diagnostic signal, cause if established, exact steps, checks and failure conditions
 needed to apply the lesson. Preserve commands, paths, versions and error text verbatim.
@@ -76,8 +93,10 @@ class CodingMemoryExtractor:
         workspace_id: str | None = None,
         branch: str | None = None,
         session_id: str = "",
+        tool_signals: list[dict[str, Any]] | None = None,
     ) -> list[CodingMemoryDraft]:
-        items = await self._candidates(messages)
+        compact = compact_tool_signals(tool_signals)
+        items = await self._candidates(messages, tool_signals=compact)
         drafts: list[CodingMemoryDraft] = []
         for item in items:
             if not isinstance(item, dict):
@@ -116,13 +135,23 @@ class CodingMemoryExtractor:
             )
         return drafts
 
-    async def _candidates(self, messages: list[dict]) -> list:
+    async def _candidates(
+        self,
+        messages: list[dict],
+        *,
+        tool_signals: list[dict[str, Any]] | None = None,
+    ) -> list:
         # An object envelope, not a bare array: JSON mode (llm_json_mode, on by
         # default) only admits objects, and the parser drops anything else.
+        payload: Any = (
+            {"dialogue": messages, "tool_signals": tool_signals}
+            if tool_signals
+            else messages
+        )
         try:
             data = await self.llm.chat_json(
                 system=_EXTRACT_PROMPT,
-                user=json.dumps(messages, ensure_ascii=False),
+                user=json.dumps(payload, ensure_ascii=False),
                 temperature=0.1,
             )
         except LLMOutputTruncatedError:
@@ -136,8 +165,8 @@ class CodingMemoryExtractor:
             starts = [i for i, m in enumerate(messages) if i and m.get("role") == "user"]
             mid = min(starts, key=lambda i: abs(i - half)) if starts else half
             return [
-                *await self._candidates(messages[:mid]),
-                *await self._candidates(messages[mid:]),
+                *await self._candidates(messages[:mid], tool_signals=tool_signals),
+                *await self._candidates(messages[mid:], tool_signals=tool_signals),
             ]
         items = data.get("candidates") if isinstance(data, dict) else None
         if not isinstance(items, list):

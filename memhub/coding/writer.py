@@ -14,7 +14,12 @@ from dataclasses import asdict, dataclass, field, replace
 
 from memhub.coding.extractor import CodingMemoryExtractor
 from memhub.coding.judge import classify_messages_is_coding
-from memhub.coding.preproc import coding_dialogue, extract_files, fit_dialogue
+from memhub.coding.preproc import (
+    coding_dialogue,
+    extract_files,
+    extract_tool_signals,
+    fit_dialogue,
+)
 from memhub.coding.reconciler import CodingMemoryReconciler
 from memhub.coding.types import (
     PROCEDURE_KIND,
@@ -129,6 +134,7 @@ class ProcedureWriter:
         request_id: str,
         workspace_id: str | None = None,
         branch: str | None = None,
+        tool_signals: list[dict] | None = None,
     ) -> ProcedureOutcome:
         """Decide and commit the procedures of one trajectory.
 
@@ -144,21 +150,30 @@ class ProcedureWriter:
                 decisions=[MemoryDecision(**d) for d in done["decisions"]],
                 committed=done["commit_passed"],
             )
-        # Only the dialogue is judged material: tool calls and their output are
-        # how the answer was reached, not what a later session needs. Fitting
-        # the budget here is what keeps long coding sessions inside the Jev
-        # state limit instead of being rejected.
+        # Only the dialogue and compact objective tool_signals are judged
+        # material: raw tool output is left out so long coding sessions stay
+        # inside the extractor and Jev budgets.
         dialogue = coding_dialogue(messages)
         source = fit_dialogue(dialogue, self.source_max_chars)
         if not await classify_messages_is_coding(source, self.factory.jev):
             # Not coding is re-decided on retry; nothing is recorded.
             return ProcedureOutcome(coding=False)
+        signals = (
+            tool_signals
+            if tool_signals is not None
+            else (
+                (raw.custom or {}).get("tool_signals")
+                or extract_tool_signals(messages)
+                or None
+            )
+        )
         drafts = await self.extractor.extract(
             source,
             files=extract_files(messages),
             workspace_id=workspace_id,
             branch=branch,
             session_id=raw.session_id,
+            tool_signals=signals,
         )
         scope = (raw.app_id, raw.user_id, raw.agent_id)
         # Same per-scope decision lock as the chat path: a concurrent write sees
@@ -171,6 +186,7 @@ class ProcedureWriter:
                 source_messages=source,
                 history_versions=histories,
                 max_state_chars=self.decision_max_state_chars,
+                tool_signals=signals,
             )
             return await self._commit(
                 _settle(ops), drafts, heads, raw, scope, request_key

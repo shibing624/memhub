@@ -363,6 +363,7 @@ class MemoryClient:
                     request_id=request_id,
                     workspace_id=workspace_id,
                     branch=branch,
+                    tool_signals=signals,
                 )
                 if procedure.committed and isinstance(self.writer, System2Writer):
                     self.factory.cache.enqueue_s2_task(

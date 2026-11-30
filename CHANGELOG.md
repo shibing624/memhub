@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **工程经验（Procedure）抽取与 JEV 裁决接入紧凑 `tool_signals` 客观执行证据**：`ProcedureWriter` 将已采集的 `tool_signals` 经 `compact_tool_signals`（剥离 `call_id`/`at`，仅保留最多 24 条 `seq/tool/target/ok/exit_code/error`）同时传入 `CodingMemoryExtractor` 与 `CodingMemoryReconciler`（JEV 判定态），在保持原始工具正文不进 `L0_RAW` 与聊天事实/画像抽取不变的前提下，支持捕捉「先报错后修复」的隐藏避坑经验，并用真实 `ok`/`exit_code` 回执校验助手口头宣称的验证结果。
 - **`memhub doctor` 输出精简**：`DSH capture` 只在监听失败时告警（健康或未启用不再占一行，状态仍可在 `memhub status` 查看）；健康时 `Detected hosts` 只显示接入数，不再列出全部宿主名，异常时仍列未接入名单；召回分桶只在有样本时分别报告，全无样本时收成一行 `Recall latency`。
 
 ## [0.2.5] — 2026-11-22

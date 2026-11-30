@@ -780,3 +780,133 @@ async def test_reconcile_keeps_a_long_session_file_list_out_of_the_judge_budget(
     assert all(len(d["files"]) == 8 for d in jev.calls[0]["state"]["drafts"])
     # The drafts themselves keep every path for the stored procedure.
     assert all(len(d.files) == 100 for d in drafts)
+
+
+async def test_procedure_pipeline_passes_compact_tool_signals_to_extractor_and_jev(
+    tmp_storage, fake_embed
+):
+    """Compact tool_signals (fail -> pass receipts) reach both CodingMemoryExtractor
+    and JEV reconciler, while raw tool output stays out of L0_RAW and chat extract."""
+    from memhub.coding.preproc import compact_tool_signals
+
+    messages = [
+        {"role": "user", "content": "修复虚拟环境安装报错"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "t1",
+                    "type": "function",
+                    "function": {
+                        "name": "execute",
+                        "arguments": json.dumps({"command": "pip install -e ."}),
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": (
+                "Exit code: 1\n"
+                + "HUGE_NOISE_" + ("x" * 2000) + "\n"
+                + "Collecting deps...\n"
+                + "ERROR: externally-managed-environment\n"
+                + "hint: See PEP 668 for the detailed specification."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "t2",
+                    "type": "function",
+                    "function": {
+                        "name": "execute",
+                        "arguments": json.dumps({"command": "uv pip install -e ."}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t2", "content": "Exit code: 0\nInstalled ok"},
+        {"role": "assistant", "content": "已装好依赖。"},
+    ]
+
+    jev = FakeJev({"scene": "CODING", "0:action": "ADD_SUPPLEMENT"})
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
+    c = client(tmp_storage, fake_embed, jev, llm)
+    r = await c.add(messages=messages, user_id="u", workspace_id="/repo", branch="main")
+    assert r.scene == "coding" and len(r.procedure_ids) == 1
+
+    # Extractor received {"dialogue": ..., "tool_signals": ...} with compact receipts (no call_id/at, no raw noise)
+    proc_call = procedure_calls(llm)[0]
+    payload = json.loads(proc_call["user"])
+    assert isinstance(payload, dict)
+    assert "dialogue" in payload and "tool_signals" in payload
+    sigs = payload["tool_signals"]
+    assert len(sigs) == 2
+    assert sigs[0]["ok"] is False and sigs[0]["exit_code"] == 1
+    assert "pip install -e ." in sigs[0]["target"]
+    assert "externally-managed-environment" in sigs[0]["error"]
+    assert "call_id" not in sigs[0] and "at" not in sigs[0]
+    assert sigs[1]["ok"] is True and sigs[1]["exit_code"] == 0
+    assert "HUGE_NOISE_" not in proc_call["user"]
+
+    # JEV reconciler also received the exact same compact tool_signals in state
+    reconcile_calls = [call for call in jev.calls if "0:action" in call["questions"]]
+    assert len(reconcile_calls) == 1
+    assert reconcile_calls[0]["state"]["tool_signals"] == sigs
+
+    # Chat extractor and L0_RAW remain untouched (dialogue only)
+    raw = c.factory.vector.get(r.memory_id)
+    assert "HUGE_NOISE_" not in raw.content
+    assert "externally-managed-environment" not in raw.content
+
+    # compact_tool_signals bounds entries, strips transport metadata, and drops transient mechanics tools
+    many = [
+        {"seq": 0, "call_id": "a", "tool": "apply_patch", "ok": False, "error": "hunk mismatch"},
+        {"seq": 1, "call_id": "b", "tool": "write_todos", "ok": False, "error": "json error"},
+        *[
+            {"seq": i + 2, "call_id": f"c{i}", "at": 12345, "tool": "execute", "ok": True}
+            for i in range(40)
+        ],
+    ]
+    compacted = compact_tool_signals(many)
+    assert len(compacted) == 24
+    assert all(s["tool"] == "execute" and "call_id" not in s and "at" not in s for s in compacted)
+    await c.aclose()
+
+
+@respx.mock
+async def test_extractor_preserves_tool_signals_when_splitting_truncated_output():
+    dialogue = [
+        {"role": "user", "content": "问题一"},
+        {"role": "assistant", "content": "已修复一"},
+        {"role": "user", "content": "问题二"},
+        {"role": "assistant", "content": "已修复二"},
+    ]
+    signals = [{"seq": 0, "tool": "execute", "target": "pytest -q", "ok": True, "exit_code": 0}]
+    seen_payloads: list[dict] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(json.loads(request.content)["messages"][1]["content"].split("\n")[0])
+        seen_payloads.append(body)
+        if len(body["dialogue"]) == len(dialogue):
+            choice = {"message": {"role": "assistant", "content": '{"candidates": [{"ta'}, "finish_reason": "length"}
+        else:
+            cand = dict(CANDIDATE, task=body["dialogue"][0]["content"])
+            choice = {"message": {"role": "assistant", "content": json.dumps({"candidates": [cand]})}, "finish_reason": "stop"}
+        return httpx.Response(
+            200,
+            json={"id": "1", "object": "chat.completion", "created": 0, "model": "m", "choices": [{"index": 0, **choice}]},
+        )
+
+    respx.post("https://api.test/v1/chat/completions").mock(side_effect=reply)
+    llm = LLMClient(base_url="https://api.test/v1", api_key="k", model="m")
+    drafts = await CodingMemoryExtractor(llm=llm).extract(dialogue, files=[], tool_signals=signals)
+    assert len(seen_payloads) == 3
+    assert all(p["tool_signals"] == signals for p in seen_payloads)
+    assert [d.task for d in drafts] == ["问题一", "问题二"]
+    await llm.aclose()
