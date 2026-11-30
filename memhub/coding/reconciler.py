@@ -154,25 +154,41 @@ class CodingMemoryReconciler:
             dict(d.to_dict(), id=i, files=d.files[:_JUDGE_FILES]) for i, d in enumerate(drafts)
         ]
 
+        selected_targets_stub = {str(i): "0" * 36 for i in range(len(drafts))}
+        action_q_overhead = _max_question_chars(
+            {
+                f"{i}:action": _action_question(
+                    i,
+                    has_target=True,
+                    has_tool_signals=bool(compact_signals),
+                )
+                for i in range(len(drafts))
+            }
+        )
+
         def make_state(
             src: list[dict],
             *,
             curr: list[dict[str, Any]] | None = None,
+            with_selected_targets: bool = False,
         ) -> dict[str, Any]:
             st: dict[str, Any] = {"source": src, "drafts": proposals}
             if compact_signals:
                 st["tool_signals"] = compact_signals
             if curr is not None:
                 st["current"] = curr
+            if with_selected_targets:
+                st["selected_targets"] = selected_targets_stub
             return st
 
-        if _size(make_state(source_messages)) > max_state_chars:
-            fixed_chars = _size(make_state([]))
+        base_overhead = max(_QUESTION_OVERHEAD, action_q_overhead)
+        if _size(make_state(source_messages, with_selected_targets=True), base_overhead) > max_state_chars:
+            fixed_chars = _size(make_state([], with_selected_targets=True), base_overhead)
             if fixed_chars <= max_state_chars:
                 source_messages = fit_dialogue(
                     source_messages, max(max_state_chars - fixed_chars, 0)
                 )
-        if _size(make_state(source_messages)) > max_state_chars:
+        if _size(make_state(source_messages, with_selected_targets=True), base_overhead) > max_state_chars:
             raise CodingDecisionError(
                 "coding source and drafts exceed the Jev context budget"
             )
@@ -274,11 +290,19 @@ class CodingMemoryReconciler:
                     )
             return per_draft, qs
 
-        # Heads are newest first; the oldest are dropped until state + largest question fits.
+        # Heads are newest first; the oldest are dropped until both target and
+        # follow-up action questions (with selected_targets) fit the budget.
         current = list(current)
         heads, questions = build_target_questions(current)
         state = make_state(source_messages, curr=current)
-        while current and _size(state, _max_question_chars(questions)) > max_state_chars:
+        while current and (
+            _size(state, _max_question_chars(questions)) > max_state_chars
+            or _size(
+                make_state(source_messages, curr=current, with_selected_targets=True),
+                action_q_overhead,
+            )
+            > max_state_chars
+        ):
             current.pop()
             heads, questions = build_target_questions(current)
             state = make_state(source_messages, curr=current)

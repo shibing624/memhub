@@ -160,7 +160,7 @@ class ProcedureWriter:
             return ProcedureOutcome(coding=False)
         signals = (
             tool_signals
-            if tool_signals is not None
+            if tool_signals
             else (
                 (raw.custom or {}).get("tool_signals")
                 or extract_tool_signals(messages)

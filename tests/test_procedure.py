@@ -910,3 +910,160 @@ async def test_extractor_preserves_tool_signals_when_splitting_truncated_output(
     assert all(p["tool_signals"] == signals for p in seen_payloads)
     assert [d.task for d in drafts] == ["问题一", "问题二"]
     await llm.aclose()
+
+
+async def test_extractor_falls_back_to_plain_list_when_all_signals_are_transient_mechanics():
+    """Mainstream host short tool names (Edit/Write/Read/MultiEdit/NotebookEdit/list_dir)
+    are filtered out; when nothing remains, extractor sends the legacy dialogue list."""
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
+    transient = [
+        {"seq": 0, "tool": "Edit", "ok": False, "error": "old_string not unique"},
+        {"seq": 1, "tool": "Write", "ok": False, "error": "retry"},
+        {"seq": 2, "tool": "Read", "ok": False, "error": "not found"},
+        {"seq": 3, "tool": "MultiEdit", "ok": False, "error": "mismatch"},
+        {"seq": 4, "tool": "NotebookEdit", "ok": False, "error": "cell missing"},
+        {"seq": 5, "tool": "list_dir", "ok": False, "error": "enoent"},
+    ]
+    dialogue = [{"role": "user", "content": "修复配置"}, {"role": "assistant", "content": "已修好"}]
+    drafts = await CodingMemoryExtractor(llm=llm).extract(dialogue, files=[], tool_signals=transient)
+    assert len(drafts) == 1
+    sent = json.loads(procedure_calls(llm)[0]["user"])
+    assert isinstance(sent, list)
+    assert sent == dialogue
+
+
+async def test_extract_tool_signals_deduplicates_across_sources_and_client_and_prioritizes_real_exec(
+    tmp_storage, fake_embed
+):
+    """1) sources.py -> MemoryClient.add double extraction does not duplicate tool_signals 2x.
+    2) Over 24 signals, transient Edit/apply_patch retries are dropped before capping so
+       middle execute/pytest passes are preserved."""
+    from memhub.coding.preproc import extract_tool_signals
+
+    # Build a 30-signal trace: 10 Edit failures, 1 real pytest failure, 1 real pytest pass, 18 Read failures
+    msgs: list[dict] = [{"role": "user", "content": "跑单测并修复"}]
+    for i in range(10):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"e{i}", "function": {"name": "Edit", "arguments": json.dumps({"path": "a.py"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"e{i}", "is_error": True, "content": "hunk mismatch"})
+    msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": "bash1", "function": {"name": "execute", "arguments": json.dumps({"command": "pytest -q"})}}]})
+    msgs.append({"role": "tool", "tool_call_id": "bash1", "content": "Exit code: 1\nAssertionError: boom"})
+    msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": "bash2", "function": {"name": "execute", "arguments": json.dumps({"command": "pytest -q"})}}]})
+    msgs.append({"role": "tool", "tool_call_id": "bash2", "content": "Exit code: 0\n5 passed"})
+    for i in range(18):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"r{i}", "function": {"name": "Read", "arguments": json.dumps({"path": "b.py"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"r{i}", "is_error": True, "content": "file not found"})
+    msgs.append({"role": "assistant", "content": "单测全过了。"})
+
+    # Pass 1 (simulates sources.py)
+    first_pass = extract_tool_signals(msgs)
+    assert [(s["call_id"], s["tool"], s["ok"]) for s in first_pass] == [
+        ("bash1", "execute", False),
+        ("bash2", "execute", True),
+    ]
+
+    # Pass 2 (simulates MemoryClient.add receiving pre-extracted tool_signals from sources.py)
+    jev = FakeJev({"scene": "CODING", "0:action": "ADD_SUPPLEMENT"})
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
+    c = client(tmp_storage, fake_embed, jev, llm)
+    r = await c.add(messages=msgs, user_id="u", workspace_id="/repo", tool_signals=first_pass)
+    raw = c.factory.vector.get(r.memory_id)
+    assert len(raw.custom["tool_signals"]) == 2
+    payload = json.loads(procedure_calls(llm)[0]["user"])
+    assert len(payload["tool_signals"]) == 2
+    assert [s["ok"] for s in payload["tool_signals"]] == [False, True]
+    await c.aclose()
+
+
+async def test_reconciler_action_question_with_target_and_tool_signals_stays_within_budget():
+    """With has_target=True and tool_signals, _action_question carries signals_note and
+    selected_targets + action_questions never exceed max_state_chars."""
+    from memhub.coding.types import CodingMemory
+
+    heads = [
+        CodingMemory(
+            memory_id=f"head-{i:02d}",
+            user_id="u",
+            task=f"Existing procedure {i}: " + ("k" * 160),
+            solution="x" * 600,
+            workspace_id="/repo",
+            branch="main",
+        )
+        for i in range(12)
+    ]
+    drafts = [
+        CodingMemoryDraft(
+            task=f"Draft {i}",
+            solution="updated fix " + ("y" * 120),
+            workspace_id="/repo",
+            branch="main",
+        )
+        for i in range(4)
+    ]
+    signals = [
+        {"seq": 0, "tool": "execute", "target": "pytest -q", "ok": False, "exit_code": 1, "error": "boom"},
+        {"seq": 1, "tool": "execute", "target": "pytest -q", "ok": True, "exit_code": 0},
+    ]
+    calls: list[tuple[dict, dict]] = []
+
+    def decide(*, state, questions):
+        calls.append((state, questions))
+        out = {}
+        for qid, q in questions.items():
+            if qid.endswith(":target"):
+                offered = [k for k in q["criteria"] if k not in ("NONE", "MULTIPLE")]
+                out[qid] = offered[0]
+            elif qid.endswith(":action"):
+                out[qid] = "ADD_OVERRIDE"
+        return out
+
+    max_chars = 11_500
+    reconciler = CodingMemoryReconciler(jev=FakeJev(decide), candidate_limit=20)
+    ops = await reconciler.reconcile(
+        drafts,
+        heads,
+        source_messages=[{"role": "user", "content": "fix bug " * 400}],
+        max_state_chars=max_chars,
+        tool_signals=signals,
+    )
+    assert len(ops) == 4
+    assert all(op.action == "ADD" and op.update_type == "OVERRIDE" for op in ops)
+    action_calls = [c for c in calls if any(k.endswith(":action") for k in c[1])]
+    assert len(action_calls) == 1
+    act_state, act_questions = action_calls[0]
+    assert "selected_targets" in act_state
+    assert "tool_signals" in act_state
+    assert len(act_state["current"]) >= 1 and len(act_state["current"]) < len(heads)
+    for qid, q in act_questions.items():
+        assert "state.tool_signals" in q["instructions"]
+        state_len = len(json.dumps(act_state, ensure_ascii=False, default=str))
+        q_len = len(json.dumps({qid: q}, ensure_ascii=False))
+        assert state_len + q_len <= max_chars
+
+
+async def test_procedure_writer_empty_tool_signals_list_falls_back_to_raw_and_messages(
+    tmp_storage, fake_embed
+):
+    """Passing tool_signals=[] directly to ProcedureWriter.write falls back to raw/messages."""
+    messages = [
+        {"role": "user", "content": "跑测试"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "execute", "arguments": json.dumps({"command": "pytest -q"})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Exit code: 0\n3 passed"},
+        {"role": "assistant", "content": "测试通过"},
+    ]
+    jev = FakeJev({"scene": "CODING", "0:action": "ADD_SUPPLEMENT"})
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
+    c = client(tmp_storage, fake_embed, jev, llm)
+    raw_res = await c.add_raw(messages=messages, user_id="u", workspace_id="/repo")
+    raw = c.factory.vector.get(raw_res.memory_id)
+    outcome = await c.procedures.write(
+        messages=messages,
+        raw=raw,
+        request_id="req-empty-sigs",
+        workspace_id="/repo",
+        tool_signals=[],
+    )
+    assert outcome.coding and outcome.committed
+    payload = json.loads(procedure_calls(llm)[0]["user"])
+    assert len(payload["tool_signals"]) == 1
+    assert payload["tool_signals"][0]["ok"] is True
+    await c.aclose()

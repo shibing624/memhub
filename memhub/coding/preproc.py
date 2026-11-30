@@ -23,15 +23,25 @@ _MAX_TOOL_SIGNALS = 24
 _TRANSIENT_MECHANICS_TOOLS: frozenset[str] = frozenset(
     {
         "apply_patch",
+        "edit",
         "edit_file",
+        "multiedit",
+        "notebookedit",
+        "write",
         "write_file",
+        "read",
         "read_file",
+        "view_file",
         "write_todos",
         "todowrite",
         "todo_write",
         "grep",
         "glob",
         "ls",
+        "list_dir",
+        "list_files",
+        "find_files",
+        "search_files",
     }
 )
 
@@ -234,35 +244,61 @@ def extract_tool_signals(
                 entry["error"] = err
         signals.append(entry)
 
+    seen_cids: set[str] = {str(s["call_id"]) for s in signals if s.get("call_id")}
+    seen_sigs: set[tuple[Any, ...]] = {
+        (s["tool"], s.get("target", ""), s["ok"], s.get("exit_code"), s.get("error", ""))
+        for s in signals
+    }
+
     for item in extra or []:
         if not isinstance(item, dict):
             continue
         cid = str(item.get("call_id") or "")
         meta = call_meta.get(cid, {})
         tool = str(item.get("tool") or meta.get("tool") or "tool")
-        target = str(item.get("target") or meta.get("target") or "")
+        target = _one_line_clip(str(item.get("target") or meta.get("target") or ""), 120)
         at = _int_or_none(item.get("at"))
         exit_code = _int_or_none(item.get("exit_code"))
         ok = bool(item.get("ok", exit_code == 0 if exit_code is not None else True))
         if exit_code is not None and exit_code != 0:
             ok = False
+        err = _one_line_clip(str(item.get("error")), 200) if (not ok and item.get("error")) else ""
+
+        # Deduplicate across repeated extraction passes (e.g. sources.py -> client.py).
+        if cid and cid in seen_cids:
+            continue
+        sig_key = (tool, target, ok, exit_code, err)
+        if not cid and sig_key in seen_sigs:
+            continue
+        if cid:
+            seen_cids.add(cid)
+        seen_sigs.add(sig_key)
+
         entry = {"seq": seq, "tool": tool, "ok": ok}
         seq += 1
         if cid:
             entry["call_id"] = cid
         if target:
-            entry["target"] = _one_line_clip(target, 120)
+            entry["target"] = target
         if at is not None:
             entry["at"] = at
         if exit_code is not None:
             entry["exit_code"] = exit_code
-        if not ok and item.get("error"):
-            entry["error"] = _one_line_clip(str(item["error"]), 200)
+        if err:
+            entry["error"] = err
         signals.append(entry)
 
     if len(signals) > _MAX_TOOL_SIGNALS:
-        # Preserve original seq numbers while bounding total stored entries.
-        signals = [*signals[:6], *signals[-(_MAX_TOOL_SIGNALS - 6) :]]
+        # Drop transient edit/read/todo retries first so they cannot evict real
+        # command/test receipts from the middle of a long session.
+        non_transient = [
+            s for s in signals if str(s.get("tool") or "").strip().lower() not in _TRANSIENT_MECHANICS_TOOLS
+        ]
+        if non_transient:
+            signals = non_transient
+        if len(signals) > _MAX_TOOL_SIGNALS:
+            # Preserve original seq numbers so downstream sees the omission gap.
+            signals = [*signals[:6], *signals[-(_MAX_TOOL_SIGNALS - 6) :]]
     return signals
 
 

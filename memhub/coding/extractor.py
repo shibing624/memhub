@@ -33,18 +33,22 @@ Use the user's explicit corrections, constraints and decisions as primary eviden
 Preserve explicit rules even if they have not been executed, but label a decision as
 a decision. Treat a fix or root cause as verified only when the source reports a
 concrete check and its outcome (or tool_signals records ok=true / exit_code=0 for
-that check). Note that some hosts only log failures in tool_signals, so the absence
-of an ok=true entry alone does not contradict a concrete passing check reported in
-the dialogue; however, if tool_signals shows a test/check failed (ok=false or
-non-zero exit_code) and neither a later ok=true signal nor a concrete passing check
-result in the dialogue shows it passed afterward, DO NOT emit a candidate claiming
-the fix works (omit the candidate instead of promoting an unverified claim or
-tentative fix). When tool_signals shows a durable environment, build, dependency,
-command or runtime failure (ok=false with a concrete error) before a later approach
-succeeded, retain the failed approach and exact error text as a reusable pitfall
-alongside the verified solution, even if the assistant's final answer omitted the
-intermediate failure. Ignore transient agent tool-use glitches in tool_signals with
-no durable engineering lesson.
+that check). Note that some hosts only log failures in tool_signals, and long
+sessions may have non-contiguous seq numbers where middle entries were omitted;
+therefore the absence of an ok=true entry alone (or a gap in seq numbers) does not
+contradict a concrete passing check reported in the dialogue. However, if a
+contiguous tool_signals trace shows a test/check failed (ok=false or non-zero
+exit_code) and neither a later ok=true signal nor a concrete passing check result
+in the dialogue shows it passed afterward, DO NOT emit a candidate claiming the fix
+works (omit the candidate instead of promoting an unverified claim or tentative
+fix). When tool_signals shows a durable environment, build, dependency, command or
+runtime failure (ok=false with a concrete error) before a later approach succeeded,
+retain the failed approach and exact error text as a reusable pitfall alongside the
+verified solution, even if the assistant's final answer omitted the intermediate
+failure. When tool_signals accompanies a slice of a longer dialogue, cite only
+signals relevant to the tasks discussed in that slice; do not attach unrelated
+signals or duplicate candidates across slices. Ignore transient agent tool-use
+glitches in tool_signals with no durable engineering lesson.
 Do not promote a proposed command, a plan or a suspected cause to a working solution.
 Skip personal identity and one-off requests.
 Keep one reusable lesson per candidate. Remove the session recap but retain the
