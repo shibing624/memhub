@@ -14,6 +14,7 @@ the memory pipeline sees the dialogue.
 """
 import json
 import re
+from collections import Counter
 from typing import Any
 
 _EXIT_CODE_RE = re.compile(r"(?m)^(?:Exit code|exit_code):\s*(-?\d+)\s*$")
@@ -245,10 +246,21 @@ def extract_tool_signals(
         signals.append(entry)
 
     seen_cids: set[str] = {str(s["call_id"]) for s in signals if s.get("call_id")}
-    seen_sigs: set[tuple[Any, ...]] = {
-        (s["tool"], s.get("target", ""), s["ok"], s.get("exit_code"), s.get("error", ""))
+    # Count only call-id-less signals already extracted from ``messages`` so a
+    # second pass (sources.py -> client.py) consumes duplicates 1-for-1 without
+    # collapsing repeated identical commands inside ``extra`` itself.
+    msg_sig_counts: Counter[tuple[Any, ...]] = Counter(
+        (
+            s["tool"],
+            s.get("target", ""),
+            s.get("at"),
+            s["ok"],
+            s.get("exit_code"),
+            s.get("error", ""),
+        )
         for s in signals
-    }
+        if not s.get("call_id")
+    )
 
     for item in extra or []:
         if not isinstance(item, dict):
@@ -267,12 +279,13 @@ def extract_tool_signals(
         # Deduplicate across repeated extraction passes (e.g. sources.py -> client.py).
         if cid and cid in seen_cids:
             continue
-        sig_key = (tool, target, ok, exit_code, err)
-        if not cid and sig_key in seen_sigs:
-            continue
         if cid:
             seen_cids.add(cid)
-        seen_sigs.add(sig_key)
+        else:
+            sig_key = (tool, target, at, ok, exit_code, err)
+            if msg_sig_counts[sig_key] > 0:
+                msg_sig_counts[sig_key] -= 1
+                continue
 
         entry = {"seq": seq, "tool": tool, "ok": ok}
         seq += 1
@@ -296,20 +309,31 @@ def extract_tool_signals(
         ]
         if non_transient:
             signals = non_transient
+            for idx, s in enumerate(signals):
+                s["seq"] = idx
         if len(signals) > _MAX_TOOL_SIGNALS:
             # Preserve original seq numbers so downstream sees the omission gap.
             signals = [*signals[:6], *signals[-(_MAX_TOOL_SIGNALS - 6) :]]
     return signals
 
 
+def _has_contiguous_seqs(items: list[dict[str, Any]]) -> bool:
+    if not items:
+        return True
+    seqs = [item.get("seq") for item in items]
+    if any(isinstance(s, bool) or not isinstance(s, int) for s in seqs):
+        return False
+    return all(seqs[i] == seqs[i - 1] + 1 for i in range(1, len(seqs)))
+
+
 def compact_tool_signals(signals: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Strip transport metadata and transient edit/read retries, keeping execution evidence."""
     if not signals:
         return []
+    valid_items = [item for item in signals if isinstance(item, dict)]
+    contiguous_in = _has_contiguous_seqs(valid_items)
     out: list[dict[str, Any]] = []
-    for item in signals:
-        if not isinstance(item, dict):
-            continue
+    for item in valid_items:
         tool = str(item.get("tool") or "tool")
         if tool.strip().lower() in _TRANSIENT_MECHANICS_TOOLS:
             continue
@@ -329,6 +353,11 @@ def compact_tool_signals(signals: list[dict[str, Any]] | None) -> list[dict[str,
             if err:
                 entry["error"] = err
         out.append(entry)
+    if contiguous_in:
+        # Filtering out Edit/Read mechanics alone must not look like an omission gap;
+        # only real >_MAX_TOOL_SIGNALS truncation below (or upstream) leaves gaps.
+        for idx, entry in enumerate(out):
+            entry["seq"] = idx
     if len(out) > _MAX_TOOL_SIGNALS:
         out = [*out[:6], *out[-(_MAX_TOOL_SIGNALS - 6) :]]
     return out

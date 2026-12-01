@@ -1067,3 +1067,123 @@ async def test_procedure_writer_empty_tool_signals_list_falls_back_to_raw_and_me
     assert len(payload["tool_signals"]) == 1
     assert payload["tool_signals"][0]["ok"] is True
     await c.aclose()
+
+
+def test_extract_tool_signals_preserves_repeated_identical_extra_receipts_without_call_id():
+    """Repeated identical commands without call_id in extra (e.g. Pi bashExecution:
+    pass -> fail -> pass) must all be retained rather than collapsed by seen_sigs."""
+    from memhub.coding.preproc import extract_tool_signals
+
+    extra = [
+        {"tool": "bash", "target": "pytest -q", "at": 100, "ok": True, "exit_code": 0},
+        {"tool": "bash", "target": "pytest -q", "at": 101, "ok": False, "exit_code": 1, "error": "boom"},
+        {"tool": "bash", "target": "pytest -q", "at": 102, "ok": True, "exit_code": 0},
+        # Even with the same timestamp, a second identical extra run is not a duplicate pass.
+        {"tool": "bash", "target": "pytest -q", "at": 102, "ok": True, "exit_code": 0},
+    ]
+    signals = extract_tool_signals([], extra=extra)
+    assert [(s["seq"], s["ok"], s["exit_code"]) for s in signals] == [
+        (0, True, 0),
+        (1, False, 1),
+        (2, True, 0),
+        (3, True, 0),
+    ]
+
+    # When a call_id-less signal originates from messages and is also echoed in extra,
+    # only the message-originated duplicate is consumed 1-for-1.
+    msgs = [
+        {"role": "tool", "name": "bash", "at": 100, "content": "Exit code: 0\nok"},
+    ]
+    deduped = extract_tool_signals(
+        msgs,
+        extra=[
+            {"tool": "bash", "at": 100, "ok": True, "exit_code": 0},
+            {"tool": "bash", "at": 105, "ok": True, "exit_code": 0},
+        ],
+    )
+    assert [(s["seq"], s.get("at"), s["ok"]) for s in deduped] == [
+        (0, 100, True),
+        (1, 105, True),
+    ]
+
+
+def test_compact_tool_signals_renumbers_seq_after_transient_filter_and_preserves_truncation_gaps():
+    """Filtering Edit/Read mechanics keeps seq contiguous; real >24 truncation keeps gaps."""
+    from memhub.coding.preproc import compact_tool_signals, extract_tool_signals
+
+    mixed = [
+        {"seq": 0, "tool": "execute", "target": "pytest -q", "ok": False, "exit_code": 1, "error": "err"},
+        {"seq": 1, "tool": "Edit", "ok": True},
+        {"seq": 2, "tool": "Read", "ok": False, "error": "enoent"},
+        {"seq": 3, "tool": "execute", "target": "pytest -q", "ok": True, "exit_code": 0},
+    ]
+    compacted = compact_tool_signals(mixed)
+    assert [s["seq"] for s in compacted] == [0, 1]
+
+    # Real >24 execution truncation in extract_tool_signals creates a gap that survives compact_tool_signals.
+    many_exec = [
+        {"tool": "execute", "target": f"cmd-{i}", "ok": True, "exit_code": 0}
+        for i in range(30)
+    ]
+    extracted = extract_tool_signals([], extra=many_exec)
+    assert len(extracted) == 24
+    assert extracted[5]["seq"] == 5 and extracted[6]["seq"] == 12
+    compacted_many = compact_tool_signals(extracted)
+    assert [s["seq"] for s in compacted_many[:7]] == [0, 1, 2, 3, 4, 5, 12]
+
+
+async def test_reconciler_accounts_for_long_custom_memory_ids_in_selected_targets_budget():
+    """Custom memory_ids longer than 36 chars are reflected in selected_targets stub sizing."""
+    from memhub.coding.types import CodingMemory
+
+    long_id_prefix = "custom-long-procedure-id-" + ("z" * 60)
+    heads = [
+        CodingMemory(
+            memory_id=f"{long_id_prefix}-{i:02d}",
+            user_id="u",
+            task=f"Proc {i}: " + ("k" * 160),
+            solution="x" * 600,
+            workspace_id="/repo",
+            branch="main",
+        )
+        for i in range(10)
+    ]
+    drafts = [
+        CodingMemoryDraft(
+            task=f"Draft {i}",
+            solution="updated fix " + ("y" * 100),
+            workspace_id="/repo",
+            branch="main",
+        )
+        for i in range(4)
+    ]
+    calls: list[tuple[dict, dict]] = []
+
+    def decide(*, state, questions):
+        calls.append((state, questions))
+        out = {}
+        for qid, q in questions.items():
+            if qid.endswith(":target"):
+                offered = [k for k in q["criteria"] if k not in ("NONE", "MULTIPLE")]
+                out[qid] = offered[0]
+            elif qid.endswith(":action"):
+                out[qid] = "ADD_OVERRIDE"
+        return out
+
+    max_chars = 10_500
+    reconciler = CodingMemoryReconciler(jev=FakeJev(decide), candidate_limit=20)
+    ops = await reconciler.reconcile(
+        drafts,
+        heads,
+        source_messages=[{"role": "user", "content": "fix bug " * 300}],
+        max_state_chars=max_chars,
+        tool_signals=[{"seq": 0, "tool": "execute", "target": "pytest -q", "ok": True, "exit_code": 0}],
+    )
+    assert len(ops) == 4
+    action_calls = [c for c in calls if any(k.endswith(":action") for k in c[1])]
+    assert len(action_calls) == 1
+    act_state, act_questions = action_calls[0]
+    for qid, q in act_questions.items():
+        state_len = len(json.dumps(act_state, ensure_ascii=False, default=str))
+        q_len = len(json.dumps({qid: q}, ensure_ascii=False))
+        assert state_len + q_len <= max_chars

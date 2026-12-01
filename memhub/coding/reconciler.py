@@ -154,7 +154,10 @@ class CodingMemoryReconciler:
             dict(d.to_dict(), id=i, files=d.files[:_JUDGE_FILES]) for i, d in enumerate(drafts)
         ]
 
-        selected_targets_stub = {str(i): "0" * 36 for i in range(len(drafts))}
+        max_target_id_len = max((len(m["memory_id"]) for m in current), default=36)
+        selected_targets_stub = {
+            str(i): "0" * max(max_target_id_len, 36) for i in range(len(drafts))
+        }
         action_q_overhead = _max_question_chars(
             {
                 f"{i}:action": _action_question(
