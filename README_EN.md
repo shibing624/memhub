@@ -9,10 +9,11 @@
 <p align="center">
   <b>Local-first Personal Memory Hub &amp; Python Memory SDK across 18 AI Tools</b><br />
   Give Claude Code, Codex, Cursor, Agentica, OpenClaw, and 13 more tools one shared long-term memory that <b>evolves versions, distills coding fixes, and syncs via Git</b>.<br />
-  <sub>100% Open-Source &amp; Local-First · Zero Account or Telemetry · #1 on LoCoMo, LongMemEval &amp; PersonaMem-v2</sub>
+  <sub>100% Open-Source &amp; Local-First · Zero Account or Telemetry · +13.4% Online Satisfactory Replies &amp; −79.8% Stale Answers · #1 on Ad-MemBench, LoCoMo, LongMemEval-S &amp; PersonaMem-v2</sub>
 </p>
 
 <p align="center">
+  <a href="https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf"><img src="https://img.shields.io/badge/Paper-PDF%20(arXiv%20pending)-b31b1b.svg" alt="Technical Paper PDF" /></a>
   <a href="https://badge.fury.io/py/memhub"><img src="https://badge.fury.io/py/memhub.svg" alt="PyPI version" /></a>
   <a href="https://github.com/shibing624/memhub/stargazers"><img src="https://img.shields.io/github/stars/shibing624/memhub?style=flat&color=yellow" alt="GitHub stars" /></a>
   <a href="https://github.com/shibing624/memhub/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
@@ -22,7 +23,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a>
+  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a> | <a href="https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf">Paper PDF</a>
 </p>
 
 <p align="center">
@@ -47,14 +48,14 @@ Project rules set in Cursor don't carry over to Claude Code or Codex. When your 
 | **Memory model** | **Versioned memory**: new facts supersede stale claims with history preserved | Append-only tool observations; old and new claims accumulate | Generic chat CRUD without version chains or validity windows |
 | **Coding awareness** | **Distills reusable bug fixes + live project rules** with file/branch drift checks | Logs file reads, edits, and session summaries | Plain-text snippets unaware of coding traces or branches |
 | **Cold start & sync** | **`memhub scan` imports past chats across 18 tools**; serverless Git / cloud-folder sync | Captures sessions after install; cloud sync tied to official account | Custom ingestion scripts; sync requires hosted cloud or server |
-| **Privacy & evals** | **100% local-first, no account or telemetry**; #1 on 3 public benchmarks | Installer prompts cloud trial & opt-out telemetry; no public memory eval | LoCoMo 65.6 (temporal 22 vs **78**) |
+| **Privacy & prod/bench evals** | **100% local-first, no account or telemetry**; **−79.8%** stale replies online, **38 ms** median read; #1 across 4 offline suites | Installer prompts cloud trial & opt-out telemetry; no public memory eval | LoCoMo 69.61 (vs **80.84**), Ad-MemBench 79.26 (vs **93.70**) |
 
 ### Highlights
 
 - **Shared across 18 AI tools, useful on Day 1**: Connects Claude Code, Codex, Cursor, Agentica, OpenClaw, and more to one local store. Incrementally imports existing local transcripts so past work isn't lost.
-- **Automatic state evolution**: When preferences or technical decisions change, a dedicated write-adjudication model retires outdated statements and surfaces only current truth — while distilling long-term habits in the background (see [Architecture & Dual-System Design](https://github.com/shibing624/memhub/blob/main/docs/architecture.md)).
+- **Automatic state evolution**: When preferences or technical decisions change, our closed-set write-adjudication model `MEMJEV` (with event-time guard) retires outdated statements, links version history, and pairs current facts with dated raw excerpts (see [Paper PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) & [Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md)).
 - **Purpose-built for coding**: Distills debugging sessions into *symptom → root cause & fix → touched files* while stripping noisy command output and automated background callbacks. Project-wide rules stay pinned, and renamed/deleted files trigger drift warnings.
-- **Sub-200ms local recall & full ownership**: Hybrid semantic + lexical search runs locally (`~0.17s`, works offline) with budgeted progressive disclosure to save tokens. Includes `memhub ui` browser management, `<private>...</private>` redaction tags, and secret scrubbing.
+- **Sub-100ms production reads & full ownership**: Production synchronous reads take **38 ms** median (**92 ms** P95, **165 ms** P99), 5k+ fact lexical recall takes **~0.17s**, and prefix caching achieves an **88.9%** hit rate. Includes `memhub ui` browser management, `<private>...</private>` redaction tags, and secret scrubbing.
 
 ---
 
@@ -118,19 +119,58 @@ See [Cross-Tool Memory Hub](https://github.com/shibing624/memhub/blob/main/docs/
 
 ## Benchmarks
 
-### 1. Public Memory Benchmarks (Same LLM & Embeddings)
+> Full experimental protocols, clustered confidence intervals, ablations, and historical runs are in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) and our paper [*Remembering What Still Holds* (PDF)](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) (submitted to arXiv; preprint link pending).
 
-Evaluated from empty stores using **Qwen3.8-27B** and **bge-m3** across all systems — the memory engine is the only variable ([protocol & reproduction](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md)):
+### 1. Two-Week Online A/B Test in Production (Tencent Advertising Support)
 
-| System | LoCoMo (308 q) | LoCoMo Temporal | LongMemEval (24 q) | PersonaMem-v2 (476 q) | Median Ingestion Time |
+Tested on 10% of production accounts matched 1:1 against a random 10% baseline sample (returning accounts: 1,240 baseline accounts / 4,620 sessions vs. 1,218 treatment accounts / 4,540 sessions; both arms share the same agent, non-thinking **Qwen3.8-27B** reader, and business tools, differing only in versioned vs. append-only memory):
+
+| Metric | Baseline (Append-only) | **memhub (Versioned)** | Absolute Δ | Relative Δ |
+|---|:---:|:---:|:---:|:---:|
+| **Satisfactory reply ↑** | 64.2% | **72.8%** | +8.6 pp | **+13.4%** |
+| **Outdated fact used ↓** | 11.4% | **2.3%** | −9.1 pp | **−79.8%** |
+| **Repeated question ↓** | 14.8% | **6.1%** | −8.7 pp | **−58.8%** |
+| **Memory complaint ↓** | 8.9% | **4.2%** | −4.7 pp | **−52.8%** |
+| **Human handoff (arm-level) ↓** | 13.1% | **11.9%** | −1.2 pp | **−9.2%** |
+| **Like / Dislike rate** | 0.28% / 0.14% | **0.30% / 0.11%** | +0.02 / −0.03 pp | **+7.1% / −21.4%** |
+| **Mean first-token latency** | 3.1 s | **3.2 s** | unchanged | — |
+
+- **Production Serving Latency**: Synchronous memory read **38 ms** median (**92 ms** P95, **165 ms** P99, 0 timeouts); async 5-turn batched write **1.42 s** median (**3.18 s** P95); cosine shortcut skips **41.2%** of decision calls and `MEMJEV` scores the rest in **42 ms** median; **88.9%** prompt prefix cache hit rate.
+
+### 2. Cross-Day Service Benchmark (Ad-MemBench) & Mechanism Diagnostics
+
+On **Ad-MemBench** (540 cross-day questions from 279 accounts sampled across 3 months of logs, including 217 change questions; shared non-thinking Qwen3.8-27B reader; GLM-5.3 pre-labeled + expert finalized, $\kappa=0.895 / 0.958$):
+
+| Evidence & Budget | Median History Tokens | Completeness ↑ | Stale ↓ (217 change q.) |
+|---|:---:|:---:|:---:|
+| Recent history (1.2k) | 980 | 65.00% | 19.35% |
+| Raw-turn RAG (k=4) | 1,112 | 72.78% | 21.20% |
+| Mem0 (k=2) | 122 | 76.11% | 10.14% |
+| Recent history (4k) | 2,680 | 89.63% | 0.92% |
+| Raw-turn RAG (k=16) | 2,855 | 90.56% | 1.38% |
+| Mem0 (k=50) | 570 | 79.26% | 3.69% |
+| **memhub (Ours)** | 2,815 | **93.70%** (506/540) | **0.46%** (only 1/217) |
+
+- **Key Diagnostics & Ablations**:
+  - **Write-policy replay (106 known-target changes)**: Versioned retired old values and kept only the new one current in **98/106** cases (Append-only left both current and retrieved stale claims in **106/106**).
+  - **Decision accuracy (600 stratified writes)**: Self-hosted `MEMJEV` ([`train-jev`](https://github.com/shibing624/train-jev)) achieves **85.83%** agreement vs. `Jev 1.13.0` 81.17%, and **88.79%** vs. 77.57% on state-changing decisions (**+11.22 pp**).
+  - **Event-time guard (all 6 arrival permutations)**: Converges to the latest value in **6/6** orders vs. **2/6** with arrival clocks.
+  - **Dated excerpts ablation (LongMemEval-S, 500 q.)**: Facts only 81.80% → **+ Excerpts 88.20%** (Assistant turn: 53.57% → **83.93%**, +30.36 pp).
+
+### 3. Full Public Memory Benchmarks (Same LLM & Embeddings)
+
+Evaluated from empty stores using **Qwen3.8-27B** reader, **DeepSeek-V4-Flash** judge, and **bge-m3** embeddings (earlier 308/24/476-question ingestion-latency runs are also preserved in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md)):
+
+| System | LoCoMo All (1,540 q) | LoCoMo Held-out (1,232 q) | LongMemEval-S Common (100 q) | LongMemEval-S All (500 q) | PersonaMem-v2 All (964 q) |
 |---|:---:|:---:|:---:|:---:|:---:|
-| **memhub** | **74.7** | **78** | **91.7** | **50.0** | **503s** |
-| hy-memory 2.0.4 | 66.6 | 61 | 70.8 | 43.5 | 2485s |
-| mem0 | 65.6 | 22 | 83.3 | 47.9 | 808s |
+| **memhub** | **80.84%** | **80.52%** | **89.00%** | **88.20%** | **51.24%** |
+| Raw turns | 78.25% | 77.52% | 83.00% | 82.60% | 47.30% |
+| Hy-Memory 2.0.4 (ultra) | 72.73% | 72.89% | 73.00% | — | 45.44% |
+| Mem0 2.2.1 | 69.61% | 69.72% | 69.00% | — | 49.90% |
 
-`memhub` ranks **#1 across all three benchmarks**, leading temporal & state-update questions by **17–56 points** while ingesting ~**5× faster** than hy-memory.
+`memhub` ranks **#1 across all three full public benchmarks** (+11.23 pp over Mem0 and +8.11 pp over Hy-Memory on LoCoMo; +5.60 pp over raw-turn retrieval on all 500 LongMemEval-S questions).
 
-### 2. End-to-End CLI Host Evaluation
+### 4. End-to-End CLI Host Evaluation
 
 Tested in an empty workspace on project codenames, timeouts, and pre-merge checks stored only in memory ([details](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md)):
 
@@ -175,7 +215,7 @@ embed_api_key: ""  # Embedding model key (supports custom embed_base_url)
 - [x] Cross-tool Memory Hub across 18 AI tools, history import & `memhub ui` dashboard
 - [x] Serverless multi-device sync (private Git / cloud folder / SSH)
 - [x] Coding procedure distillation, pinned project rules & file drift checks
-- [x] #1 on LoCoMo / LongMemEval / PersonaMem-v2 & 5/5 real CLI host eval
+- [x] Two-week production A/B validation & #1 on Ad-MemBench / LoCoMo / LongMemEval-S / PersonaMem-v2 & 5/5 real CLI host eval
 - [ ] Hosted HTTP MCP for stateless remote agents
 - [ ] Multi-hop retrieval enhancements (LoCoMo multi-hop)
 - [ ] Code-memory benchmark evaluations (CodeMemoryBench, etc.)
@@ -184,6 +224,7 @@ Feedback and feature requests welcome in [Issues](https://github.com/shibing624/
 
 ## News
 
+- [2026/12/03] **Technical Paper Released**: Published [*Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support*](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) (submitted to arXiv, preprint pending), reporting our two-week production A/B results (+13.4% satisfactory replies, −79.8% stale answers, 38 ms read latency), Ad-MemBench (540 questions, 93.70%), full public benchmarks, and diagnostic ablations.
 - [2026/11/22] **v0.2.5**: Whole-turn `<private>` blocks and `memhub_excluded_projects`; optional DeepSeek Harness live capture; scheduled tasks and background reports stay out of memory; memory tool replies are size-capped. See [Release-v0.2.5](https://github.com/shibing624/memhub/releases/tag/v0.2.5).
 - [2026/11/12] **v0.2.4**: Expanded to 18 AI hosts; `memhub install-host` auto-detects installed tools; added `memhub doctor` and budgeted progressive disclosure; unified Agentica CLI/Web/Desktop/IM capture. See [Release-v0.2.4](https://github.com/shibing624/memhub/releases/tag/v0.2.4).
 - [2026/11/03] **v0.2.3**: Automatic Cursor capture & prompt recall; added `memhub remember`; refreshed light-theme `memhub ui` and compact vector storage. See [Release-v0.2.3](https://github.com/shibing624/memhub/releases/tag/v0.2.3).
@@ -208,7 +249,7 @@ Full documentation: **[https://shibing624.github.io/memhub](https://shibing624.g
 | [Cross-Tool Memory Hub](https://github.com/shibing624/memhub/blob/main/docs/memhub.md) · [Multi-Device Sync](https://github.com/shibing624/memhub/blob/main/docs/memhub-server.md) | [System Architecture](https://github.com/shibing624/memhub/blob/main/docs/architecture.md) |
 | [Installation & Config](https://github.com/shibing624/memhub/blob/main/docs/getting-started/installation.md) · [SDK Quickstart](https://github.com/shibing624/memhub/blob/main/docs/getting-started/quickstart.md) | [Four-Layer Cognitive Memory](https://github.com/shibing624/memhub/blob/main/docs/memory_layers.md) |
 | [Framework Integrations](https://github.com/shibing624/memhub/blob/main/docs/integrations.md) · [MCP & REST API](https://github.com/shibing624/memhub/blob/main/docs/mcp_integration.md) | [JEV Write Adjudication & Version Chains](https://github.com/shibing624/memhub/blob/main/docs/jev-memory-design.md) |
-| [Public Benchmarks](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI Host Evaluation](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [Runnable Examples](https://github.com/shibing624/memhub/blob/main/examples/README.md) |
+| [Benchmarks & Paper Experiments](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) · [CLI Host Evaluation](https://github.com/shibing624/memhub/blob/main/docs/host-eval.md) | [Technical Paper PDF (arXiv pending)](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) · [Runnable Examples](https://github.com/shibing624/memhub/blob/main/examples/README.md) |
 
 ## Community & Support
 
@@ -222,6 +263,14 @@ Full documentation: **[https://shibing624.github.io/memhub](https://shibing624.g
 ## Citation
 
 ```bibtex
+@article{xu2026versionedmemory,
+  author  = {Xu, Ming and Sun, Yiding and Shang, Linfang and Hu, Lingxiang and Zheng, Ning and Xu, Wei},
+  title   = {Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support},
+  journal = {arXiv preprint (submitted)},
+  year    = {2026},
+  url     = {https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf}
+}
+
 @misc{xu2026memhub,
   author    = {Xu, Ming},
   title     = {memhub: Personal Memory Hub and Dual-System Layered Memory SDK for AI Agents},

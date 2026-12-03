@@ -1,6 +1,8 @@
 # JEV 记忆决策与迁移
 
 > 可选阅读。这一页是写入决策的实现说明，写应用时不用看。
+>
+> 写时版本化、事件时间保护与 `MEMJEV` 决策模型的实证评估见 [benchmarks.md](benchmarks.md) 及技术论文 [*Remembering What Still Holds*](public/Versioned-memory.pdf)。
 
 实现只保留 system1 和 dual。
 
@@ -108,6 +110,7 @@ System2（v3，对齐 hy-memory 2.0.4）产出三类 L3：
 ## 配置与限制
 
 JEV 可使用 `jev=` 注入 provider，或配置 `jev_api_key` / `jev_endpoint` / `jev_model`。
+除官方 `jev-1.13.0` 外，也可使用开源 [`train-jev`](https://github.com/shibing624/train-jev) 训练并自托管 `MEMJEV`（基于 Qwen3.8-27B LoRA + 24 槽位分类头）。在 600 条分层写入盲测中，`MEMJEV` 总一致率达 **85.83%**（vs `Jev 1.13.0` 81.17%），关键状态变更决策达 **88.79%**（+11.22 pp），中位决策耗时 **42 ms**；配合余弦阈值短路（0.60）可直接跳过 **41.2%** 的生产写入决策调用。
 `Settings.from_dict({"jev_api_key": ..., "jev_endpoint": ...})` 只接受规范平铺配置。密钥放 `jev_api_key` 或 `MEMHUB_JEV_API_KEY`。
 默认并发 4，HTTP 客户端复用，429/529/502/503/504 有限重试；按问题数量和字符预算拆包。
 字符预算是保守配置，不是 tokenizer 实测 token 数。

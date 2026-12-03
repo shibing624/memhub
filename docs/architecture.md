@@ -1,6 +1,8 @@
 # memhub 架构说明
 
 > 可选阅读。安装、写记忆、接 MemHub 都不用看这一页。
+>
+> 关于写时版本化架构、生产实测延迟与消融分析，也可阅读技术论文 [*Remembering What Still Holds*](public/Versioned-memory.pdf)（[GitHub PDF](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)）。
 
 memhub 采用「核心 SDK + 生态接入层」的分层设计。**SDK 是唯一的核心**，对外的
 CLI / REST / MCP / Skill 都是围绕它的并列接入方式（frontends），互不依赖、可按需启用。
@@ -111,5 +113,10 @@ Python 侧的全量语料读取与缓存重建。
 召回，写后首次召回中位 2.77s、随后稳态 0.89s。偶发的 7s 以上样本与后台写入或
 机器负载同时出现，不能稳定复现，不要拿单次样本判断回归；`doctor` 也要求最近
 5 个样本里至少 3 个超阈值才告警。真正确认长尾要在固定查询集上重复多轮取分位数。
+
+**生产集群实测**（两周线上 A/B，vLLM + 2×H20 集群）：同步读记忆中位耗时 **38 ms**、
+P95 **92 ms**、P99 **165 ms**；每 5 轮批量异步写入中位 **1.42 s**（P95 **3.18 s**）；
+>5,000 条记忆长账号在采用变更触发词法索引重建后，词法召回由 0.70 s 降至 **0.17 s**；
+动态记忆块后置使输入前缀缓存命中率达到 **88.9%**。详见 [benchmarks.md](benchmarks.md)。
 
 更多接入与部署细节见 [mcp_integration.md](mcp_integration.md)。
