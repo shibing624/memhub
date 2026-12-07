@@ -370,16 +370,22 @@ class HubWriteQueue:
                         await self._idle()
                 continue
             request_id, payload = item
+            watchdog: asyncio.Timeout | None = None
             try:
                 # A model call that never returns must not hold the queue hostage:
                 # past the watchdog the write fails retryably instead of needing a
                 # process restart to unblock every row behind it.
                 if self._job_timeout > 0:
-                    result = await asyncio.wait_for(
-                        self._process(payload), self._job_timeout
-                    )
+                    async with asyncio.timeout(self._job_timeout) as watchdog:
+                        result = await self._process(payload)
                 else:
                     result = await self._process(payload)
+            except TimeoutError as exc:
+                if watchdog is not None and watchdog.expired():
+                    exc = TimeoutError(
+                        f"write job exceeded {self._job_timeout:g}s timeout"
+                    )
+                self._finish_error(request_id, exc)
             except Exception as exc:
                 self._finish_error(request_id, exc)
             else:
