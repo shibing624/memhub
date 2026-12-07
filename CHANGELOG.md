@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **修复单个写入卡死拖住整个 Hub 写队列**：`WriteQueue._run` 等待一次写入没有超时上限，模型调用挂住后队列里所有行一直 pending，只有重启进程才能解封。新增 `write_job_timeout_seconds`（默认 1800）看门狗，超时把写入转成普通的可重试失败。新增看门狗回归测试。
+- **coding 写入的 Jev 决策并发执行**：候选筛选按页逐个 await、MULTIPLE 展开按 draft 逐个 await，而 chat 路径（`agent/reconciler.py`）和 `reconcile_concurrency` 配置早已支持并发。筛选页与 MULTIPLE 展开互不依赖，改为 `asyncio.gather` 一起发出，并发度仍由 JevClient 自带的信号量（`reconcile_concurrency`，默认 4）约束，决策语义不变。新增两个并发回归测试。
 - **修复 Codex `config.toml` 出现两份 `[mcp_servers.memhub]` 导致无法启动**：手工写入或 `codex mcp add` 注册的同名裸表在安装器标记块之外，安装/升级时安装器只替换自己的标记块、感知不到裸表，文件里出现重复表后 Codex 拒绝解析整个配置（报 `duplicate key`），对话中断且重启后无法启动。`TomlMcp.install` 现在先把标记块外的同名表（含子表）吸收掉再写入标记块，保证同名 server 只注册一次，其余内容保持字节不变。新增回归测试。
 - **工程经验（Procedure）抽取与 JEV 裁决接入紧凑 `tool_signals` 客观执行证据**：`ProcedureWriter` 将已采集的 `tool_signals` 经 `compact_tool_signals`（剥离 `call_id`/`at`，过滤 `Edit`/`Read`/`apply_patch`/`write_todos` 等临时操作重试，仅保留最多 24 条 `seq/tool/target/ok/exit_code/error`）同时传入 `CodingMemoryExtractor` 与 `CodingMemoryReconciler`（JEV 判定态），并对 `sources.py` → `client.py` 跨阶段信号去重、先过滤再截断以及在 JEV 预算中计入 `selected_targets` 与 `action_questions` 开销；在保持原始工具正文不进 `L0_RAW` 与聊天事实/画像抽取不变的前提下，支持捕捉「先报错后修复」的隐藏避坑经验，并用真实 `ok`/`exit_code` 回执校验助手口头宣称的验证结果。
 - **`memhub doctor` 输出精简**：`DSH capture` 只在监听失败时告警（健康或未启用不再占一行，状态仍可在 `memhub status` 查看）；健康时 `Detected hosts` 只显示接入数，不再列出全部宿主名，异常时仍列未接入名单；召回分桶只在有样本时分别报告，全无样本时收成一行 `Recall latency`。

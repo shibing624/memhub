@@ -64,6 +64,7 @@ class HubWriteQueue:
         retry_max_seconds: float = 1800.0,
         on_idle: IdleHook | None = None,
         idle_seconds: float = 300.0,
+        job_timeout_seconds: float = 1800.0,
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path)
@@ -101,6 +102,7 @@ class HubWriteQueue:
         self._max_attempts = max_attempts
         self._retry_base = retry_base_seconds
         self._retry_max = retry_max_seconds
+        self._job_timeout = job_timeout_seconds
         self._on_idle = on_idle
         self._idle_seconds = idle_seconds
         self.last_idle_error: str | None = None
@@ -369,7 +371,15 @@ class HubWriteQueue:
                 continue
             request_id, payload = item
             try:
-                result = await self._process(payload)
+                # A model call that never returns must not hold the queue hostage:
+                # past the watchdog the write fails retryably instead of needing a
+                # process restart to unblock every row behind it.
+                if self._job_timeout > 0:
+                    result = await asyncio.wait_for(
+                        self._process(payload), self._job_timeout
+                    )
+                else:
+                    result = await self._process(payload)
             except Exception as exc:
                 self._finish_error(request_id, exc)
             else:
