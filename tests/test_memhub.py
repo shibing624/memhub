@@ -1268,6 +1268,39 @@ def test_toml_mcp_absorbs_bare_memhub_table(tmp_path: Path) -> None:
     assert list(again["mcp_servers"]) == ["other", "memhub"]
 
 
+@pytest.mark.parametrize(
+    "bare_toml",
+    [
+        '["mcp_servers"."memhub"]\ncommand = "/old/bin/python"\n\n'
+        '["mcp_servers"."memhub"."env"]\nFOO = "1"\n',
+        "[mcp_servers.'memhub'] # hand-written\ncommand = \"/old/bin/python\"\n",
+        "[ mcp_servers . memhub ]\ncommand = \"/old/bin/python\"\n",
+        "[mcp_servers.memhub]",  # bare table at EOF without trailing newline
+    ],
+)
+def test_toml_mcp_absorbs_quoted_commented_and_eof_bare_tables(
+    tmp_path: Path, bare_toml: str
+) -> None:
+    from memhub.hub.hosts import Launch, TomlMcp
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'model = "gpt-5"\n'
+        "\n"
+        "[mcp_servers.memhub2]\n"
+        'command = "/bin/keep"\n'
+        "\n"
+        f"{bare_toml}"
+    )
+    launch = Launch(host="codex", hub_dir=tmp_path / "hub")
+    TomlMcp().install(cfg, launch)
+    data = tomllib.loads(cfg.read_text())
+    assert list(data["mcp_servers"]) == ["memhub2", "memhub"]
+    assert data["mcp_servers"]["memhub2"]["command"] == "/bin/keep"
+    assert data["mcp_servers"]["memhub"]["args"][:2] == ["-m", "memhub.hub.mcp"]
+    assert data["model"] == "gpt-5"
+
+
 def test_agentica_yaml_install_keeps_comments_and_uninstall_restores_bytes(
     tmp_path: Path,
 ) -> None:

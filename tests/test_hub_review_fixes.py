@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -418,14 +419,17 @@ def test_inline_turn_survives_an_unreachable_core(tmp_path: Path, monkeypatch) -
 async def test_stalled_write_fails_retryably_instead_of_hanging(tmp_path: Path) -> None:
     # A model call that never returns used to hold the queue forever: every row
     # behind it stayed pending until a restart. The watchdog turns it into an
-    # ordinary retryable failure.
+    # ordinary retryable failure so subsequent jobs still complete.
     release = asyncio.Event()
+    processed: list[str] = []
 
-    async def stuck(_p: dict) -> dict:
-        await release.wait()  # never released: the hung provider call
-        return {}
+    async def process(payload: dict) -> dict:
+        if payload["request_id"] == "stall":
+            await release.wait()  # never released: the hung provider call
+        processed.append(payload["request_id"])
+        return {"ok": True}
 
-    queue = HubWriteQueue(tmp_path / "hub.db", stuck, job_timeout_seconds=0.2)
+    queue = HubWriteQueue(tmp_path / "hub.db", process, job_timeout_seconds=0.2)
     queue.start()
     queue.submit(
         {
@@ -436,13 +440,115 @@ async def test_stalled_write_fails_retryably_instead_of_hanging(tmp_path: Path) 
             "raw_only": False,
         }
     )
-    deadline = time.time() + 5
+    queue.submit(
+        {
+            "content": "after",
+            "messages": [{"role": "user", "content": "ok"}],
+            "session_id": "s",
+            "request_id": "after",
+            "raw_only": False,
+        }
+    )
+    after = await asyncio.wait_for(queue.wait("after"), timeout=5)
+    assert after["status"] == "done"
+    assert processed == ["after"]
     job = queue.get("stall")
-    while job["attempts"] == 0 and time.time() < deadline:
-        await asyncio.sleep(0.05)
-        job = queue.get("stall")
     assert job["attempts"] == 1
     assert job["status"] == "pending"  # retryable, not failed
-    assert job["error"].startswith("TimeoutError")
+    assert job["error"] == "TimeoutError: write job exceeded 0.2s timeout"
     release.set()
     await queue.close()
+
+
+async def test_write_timeout_after_persist_replays_idempotently(
+    tmp_path: Path, fake_embed, fake_llm, fake_jev, monkeypatch
+) -> None:
+    # If the watchdog cancels a write after vector persistence has already
+    # committed (before request_outcomes is written), retrying the same
+    # request_id must replay cleanly via raw_id / versions.db plan recovery
+    # without duplicating nodes or raising IdempotencyConflictError.
+    core = _core(tmp_path / "hub", fake_embed, fake_llm, fake_jev)
+    vector = core.factory.vector
+    orig_apply = vector.apply_version_plan
+    orig_upsert = vector.upsert
+    release_threads = threading.Event()
+    delayed_apply = False
+    delayed_upsert = False
+
+    def slow_after_apply(**kwargs):
+        nonlocal delayed_apply
+        ok = orig_apply(**kwargs)
+        if not delayed_apply:
+            delayed_apply = True
+            release_threads.wait(timeout=5)  # watchdog cancels await to_thread after commit
+        return ok
+
+    def slow_after_upsert(nodes):
+        nonlocal delayed_upsert
+        orig_upsert(nodes)
+        if any(n.content == "仅存原文" for n in nodes) and not delayed_upsert:
+            delayed_upsert = True
+            release_threads.wait(timeout=5)  # watchdog cancels await to_thread after L0 upsert
+
+    monkeypatch.setattr(vector, "apply_version_plan", slow_after_apply)
+    monkeypatch.setattr(vector, "upsert", slow_after_upsert)
+
+    async def process(payload: dict) -> dict:
+        kwargs = {
+            "content": payload["content"],
+            "messages": payload["messages"],
+            "user_id": HUB_USER_ID,
+            "agent_id": "",
+            "session_id": payload["session_id"],
+            "memory_at": payload["memory_at"],
+            "request_id": payload["request_id"],
+        }
+        if payload["raw_only"]:
+            result = await core.add_raw(**kwargs)
+        else:
+            result = await core.add(**kwargs)
+        return result.to_dict()
+
+    queue = HubWriteQueue(
+        tmp_path / "hub.db",
+        process,
+        retry_base_seconds=0.05,
+        job_timeout_seconds=0.3,
+    )
+    queue.start()
+    try:
+        queue.submit(
+            {
+                "content": "部署脚本用 uv 运行",
+                "messages": None,
+                "session_id": "s-add",
+                "request_id": "req-add-after-persist",
+                "raw_only": False,
+            }
+        )
+        queue.submit(
+            {
+                "content": "仅存原文",
+                "messages": None,
+                "session_id": "s-raw",
+                "request_id": "req-raw-after-persist",
+                "raw_only": True,
+            }
+        )
+        done_add = await asyncio.wait_for(queue.wait("req-add-after-persist"), timeout=5)
+        done_raw = await asyncio.wait_for(queue.wait("req-raw-after-persist"), timeout=5)
+    finally:
+        release_threads.set()
+        await queue.close()
+
+    assert delayed_apply and delayed_upsert
+    assert done_add["status"] == "done"
+    assert done_add["attempts"] == 1
+    assert done_raw["status"] == "done"
+    assert done_raw["attempts"] == 1
+    nodes = await core.list(user_id=HUB_USER_ID, agent_id="", limit=20)
+    raws = [n for n in nodes if n.layer == Layer.L0_RAW.value]
+    facts = [n for n in nodes if n.layer != Layer.L0_RAW.value]
+    assert len(raws) == 2
+    assert len(facts) == len(done_add["result"]["extra_node_ids"])
+    await core.aclose()

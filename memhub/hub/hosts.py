@@ -235,8 +235,10 @@ class TomlMcp:
     # second header). Absorb any bare table — and its sub-tables — into the
     # marked block so the block stays the single registration.
     _bare = re.compile(
-        rf"(?m)^[ \t]*\[[ \t]*mcp_servers\.(?:{re.escape(MCP_NAME)}|\"{re.escape(MCP_NAME)}\")"
-        rf"(?:\.[^\]\n]*)?\][^\S\n]*\n(?:^(?![ \t]*\[).*\n?)*"
+        rf"(?m)^[ \t]*\[[ \t]*(?:mcp_servers|\"mcp_servers\"|'mcp_servers')"
+        rf"[ \t]*\.[ \t]*(?:{re.escape(MCP_NAME)}|\"{re.escape(MCP_NAME)}\"|'{re.escape(MCP_NAME)}')"
+        rf"(?:[ \t]*\.[^\]\n]*)?[ \t]*\][^\S\n]*(?:#[^\n]*)?"
+        rf"(?:\n(?:^(?![ \t]*\[).*\n?)*|$)"
     )
 
     def install(self, path: Path, launch: Launch) -> None:
