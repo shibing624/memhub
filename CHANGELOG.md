@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **宿主原生记忆兼容方案（`memhub install-host --exclusive` 与 `memhub doctor` 冲突检测）**：`memhub doctor` 现在会检查已接入宿主（Claude Code、Codex、Hermes、Agentica）是否仍开启与 MemHub 重叠的内置记忆开关并给出提示；`memhub install-host` 默认不强改宿主开关（仅提示），显式传入 `--exclusive` 时可在保留 `AGENTS.md`/`CLAUDE.md` 与单宿主原文检索的前提下，一键关闭各宿主冗余的内置记忆（尚无备份时自动生成 `.memhub-hub.bak`，`uninstall-host` 不自动重开）；同时更新 `memhub-recall/SKILL.md` 明确静态规则、单端会话检索与跨工具长期记忆的三方分工，保持 MCP 工具 `memory_*` 命名不变以兼容各大宿主的 `mcp__memhub__` 前缀机制。
 - **修复单个写入卡死拖住整个 Hub 写队列**：`WriteQueue._run` 等待一次写入没有超时上限，模型调用挂住后队列里所有行一直 pending，只有重启进程才能解封。新增 `write_job_timeout_seconds`（默认 1800）看门狗，超时把写入转成普通的可重试失败。新增看门狗回归测试。
 - **coding 写入的 Jev 决策并发执行**：候选筛选按页逐个 await、MULTIPLE 展开按 draft 逐个 await，而 chat 路径（`agent/reconciler.py`）和 `reconcile_concurrency` 配置早已支持并发。筛选页与 MULTIPLE 展开互不依赖，改为 `asyncio.gather` 一起发出，并发度仍由 JevClient 自带的信号量（`reconcile_concurrency`，默认 4）约束，决策语义不变。新增两个并发回归测试。
 - **修复 Codex `config.toml` 出现两份 `[mcp_servers.memhub]` 导致无法启动**：手工写入或 `codex mcp add` 注册的同名裸表在安装器标记块之外，安装/升级时安装器只替换自己的标记块、感知不到裸表，文件里出现重复表后 Codex 拒绝解析整个配置（报 `duplicate key`），对话中断且重启后无法启动。`TomlMcp.install` 现在先把标记块外的同名表（含子表）吸收掉再写入标记块，保证同名 server 只注册一次，其余内容保持字节不变。新增回归测试。

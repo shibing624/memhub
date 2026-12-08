@@ -68,3 +68,9 @@ CLI 入口是 `python3 -m memhub.cli <子命令>`，安装后也可直接 `memhu
 标签内的 `hunter2` 不会进库，标签外的连接串会；标签外的回答或工具输出若复述它，仍可能被采集。
 整条提问用 `<private>...</private>` 包住时，本轮提问、回答和工具记录都不写入 MemHub。
 本机的 `memhub_excluded_projects` 可停用匹配目录的采集与召回；当宿主未提供项目根时，MCP 记忆工具可传 `workspace` 供排除检查。
+
+## 与宿主原生记忆的分工
+
+- **静态红线（"always / never" 规则）**：仍留在宿主规则文件（`AGENTS.md` / `CLAUDE.md`）。
+- **单宿主原文搜索**（如 Agentica `search_session`、Hermes `session_search`）：可正常保留，用于零成本检索当前宿主的近端原始会话。
+- **跨工具长期记忆**（个人偏好、事实变更、跨端原话、工程排障经验）：统一使用 `memhub` MCP 工具读写；如未关闭宿主内置自动记忆，请勿再用宿主自带 `MEMORY.md` / `save_memory` 重复记录同类偏好与决策，避免双写分叉。

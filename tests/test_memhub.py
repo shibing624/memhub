@@ -43,7 +43,7 @@ from memhub.hub import (
     scan_sources,
     uninstall_host,
 )
-from memhub.hub.hosts import TRAE_MCP
+from memhub.hub.hosts import TRAE_MCP, hosts_native_memory_conflicts
 from memhub.hub.browse import is_excluded_workspace
 from memhub.hub.queue import HubWriteQueue
 from memhub.hub.server import (
@@ -4865,6 +4865,138 @@ async def test_deleted_l0_raw_excluded_from_conversation_recall_and_context_peer
             expanded = await hub.get_conversation(human_l0[:8], context_turns=2)
             peer_ids = {c["memory_id"] for c in expanded["conversations"]}
             assert peer_ids == {human_l0}
+
+
+def test_install_host_exclusive_disables_native_memory_and_doctor_warns(
+    tmp_path: Path, monkeypatch
+) -> None:
+    hub = tmp_path / "hub"
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps({"model": "sonnet"}))
+    (home / ".codex").mkdir(parents=True)
+    codex_toml = (
+        "# user comment kept\n"
+        'model = "gpt-5"\n\n'
+        "[features]\n"
+        "hooks = true\n"
+        "memories = true  # codex native memory\n"
+    )
+    (home / ".codex" / "config.toml").write_text(codex_toml)
+    (home / ".hermes").mkdir(parents=True)
+    (home / ".hermes" / "config.yaml").write_text("# hermes config\nmodel: test\n")
+    (home / ".agentica").mkdir(parents=True)
+    (home / ".agentica" / "config.yaml").write_text("active_profile: p1\n")
+
+    # Default install-host warns about overlapping built-in memory without editing host toggles.
+    for h in ("claude-code", "codex", "hermes", "agentica"):
+        res = install_host(h, hub_dir=hub, home=home)
+        assert "native_memory_warning" in res
+    assert "autoMemoryEnabled" not in json.loads((home / ".claude" / "settings.json").read_text())
+    assert tomllib.loads((home / ".codex" / "config.toml").read_text())["features"]["memories"] is True
+
+    # Doctor flags wired hosts with active built-in memory.
+    empty_path = tmp_path / "empty-bin"
+    empty_path.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("MEMHUB_JEV_API_KEY", "k")
+    monkeypatch.setenv("MEMHUB_LLM_API_KEY", "k")
+    monkeypatch.setenv("MEMHUB_EMBED_API_KEY", "k")
+    monkeypatch.setattr(cli_hub, "daemon_status", lambda _root: {"writes": {"failed": 0}})
+
+    report_before = cli_hub.run_doctor(hub)
+    native_rows = [c for c in report_before["checks"] if c["name"] == "Native memory"]
+    assert len(native_rows) == 1 and native_rows[0]["status"] == "warn"
+    for h in ("claude-code", "codex", "hermes", "agentica"):
+        assert h in native_rows[0]["detail"]
+
+    # Exclusive install disables all four built-in memory toggles cleanly and idempotently.
+    for h in ("claude-code", "codex", "hermes", "agentica"):
+        res_excl = install_host(h, hub_dir=hub, home=home, exclusive=True)
+        assert res_excl["native_memory_disabled"] is True
+        res_idem = install_host(h, hub_dir=hub, home=home, exclusive=True)
+        assert res_idem["native_memory_disabled"] is False
+
+    assert json.loads((home / ".claude" / "settings.json").read_text())["autoMemoryEnabled"] is False
+    codex_after = (home / ".codex" / "config.toml").read_text()
+    assert "# user comment kept" in codex_after and "# codex native memory" in codex_after
+    assert tomllib.loads(codex_after)["features"]["memories"] is False
+    hermes_after = yaml.safe_load((home / ".hermes" / "config.yaml").read_text())
+    assert hermes_after["memory"]["memory_enabled"] is False
+    assert hermes_after["memory"]["user_profile_enabled"] is False
+    agentica_after = yaml.safe_load((home / ".agentica" / "config.yaml").read_text())
+    assert agentica_after["settings"]["builtin_memory"] is False
+
+    # Once resolved, doctor hides the Native memory warning line.
+    report_after = cli_hub.run_doctor(hub)
+    assert [c for c in report_after["checks"] if c["name"] == "Native memory"] == []
+    skill_text = (home / ".claude" / "skills" / "memhub-recall" / "SKILL.md").read_text()
+    assert "与宿主原生记忆的分工" in skill_text
+
+
+def test_exclusive_native_memory_edge_cases(tmp_path: Path) -> None:
+    """Cover YAML null sections, dotted/quoted TOML keys, EOF without newline,
+    Claude env override, Agentica active-profile override, and broken TOML surfacing."""
+    hub = tmp_path / "hub"
+    home = tmp_path / "home"
+
+    # 1. Hermes & Agentica with null sections + Agentica active-profile override.
+    (home / ".hermes").mkdir(parents=True)
+    (home / ".hermes" / "config.yaml").write_text("memory:\n")
+    (home / ".agentica").mkdir(parents=True)
+    (home / ".agentica" / "config.yaml").write_text(
+        "active_profile: p1\n"
+        "profiles:\n"
+        "  p1:\n"
+        "    builtin_memory: true\n"
+        "    enable_long_term_memory: true\n"
+        "settings:\n"
+    )
+    assert install_host("hermes", hub_dir=hub, home=home, exclusive=True)["native_memory_disabled"] is True
+    assert yaml.safe_load((home / ".hermes" / "config.yaml").read_text())["memory"] == {
+        "memory_enabled": False,
+        "user_profile_enabled": False,
+    }
+    assert install_host("agentica", hub_dir=hub, home=home, exclusive=True)["native_memory_disabled"] is True
+    ag_cfg = yaml.safe_load((home / ".agentica" / "config.yaml").read_text())
+    assert ag_cfg["settings"]["builtin_memory"] is False
+    assert ag_cfg["profiles"]["p1"]["builtin_memory"] is False
+    assert ag_cfg["profiles"]["p1"]["enable_long_term_memory"] is False
+    assert hosts_native_memory_conflicts(["hermes", "agentica"], home=home) == {}
+
+    # 2. Codex dotted top-level key and quoted section/key + EOF without trailing newline.
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "config.toml").write_text('model = "gpt-5"\nfeatures.memories = true\n')
+    assert install_host("codex", hub_dir=hub, home=home, exclusive=True)["native_memory_disabled"] is True
+    dotted_parsed = tomllib.loads((home / ".codex" / "config.toml").read_text())
+    assert dotted_parsed["features"]["memories"] is False
+
+    from memhub.hub.hosts import _set_toml_section_bool
+    quoted_updated = _set_toml_section_bool('["features"]\n"memories" = true\n', "features", "memories", False)
+    assert tomllib.loads(quoted_updated)["features"]["memories"] is False
+    eof_updated = _set_toml_section_bool("[features]\nhooks = true", "features", "memories", False)
+    assert tomllib.loads(eof_updated)["features"] == {"hooks": True, "memories": False}
+
+    # 3. Claude env CLAUDE_CODE_DISABLE_AUTO_MEMORY="0" overrides autoMemoryEnabled=false.
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"autoMemoryEnabled": False, "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}})
+    )
+    assert "claude-code" in hosts_native_memory_conflicts(["claude-code"], home=home)
+    assert install_host("claude-code", hub_dir=hub, home=home, exclusive=True)["native_memory_disabled"] is True
+    assert hosts_native_memory_conflicts(["claude-code"], home=home) == {}
+
+    # 4. Non-adapter host (cursor) does not emit native_memory_disabled=False.
+    cursor_res = install_host("cursor", hub_dir=hub, home=home, exclusive=True)
+    assert "native_memory_disabled" not in cursor_res
+
+    # 5. Broken Codex TOML is surfaced (never silently swallowed) by conflicts & exclusive install.
+    (home / ".codex" / "config.toml").write_text("features = [unclosed\n")
+    broken_conflicts = hosts_native_memory_conflicts(["codex"], home=home)
+    assert "cannot parse" in broken_conflicts["codex"]
+    broken_res = install_host("codex", hub_dir=hub, home=home, exclusive=True)
+    assert "native_memory_error" in broken_res
 
 
 

@@ -442,15 +442,21 @@ def hub_install_host(
         "auto",
         help=f"{' | '.join(hub_hosts.HOSTS)} | auto | all（默认 auto 只接入本机已安装工具）",
     ),
+    exclusive: bool = typer.Option(
+        False,
+        "--exclusive",
+        help="同时关闭支持宿主（Claude Code / Codex / Hermes / Agentica）的内置记忆，避免双写与重复注入",
+    ),
     hub_dir: str | None = HubDir,
 ) -> None:
     """安装 Hub MCP 代理、recall skill 与采集 Hook（默认自动探测本机已安装工具）。"""
-    _echo(
-        [
-            hub_hosts.install_host(item, hub_dir=hub_dir)
-            for item in _targets(host)
-        ]
-    )
+    kwargs: dict[str, Any] = {"hub_dir": hub_dir}
+    if exclusive:
+        kwargs["exclusive"] = True
+    results = [hub_hosts.install_host(item, **kwargs) for item in _targets(host)]
+    _echo(results)
+    if any(r.get("native_memory_error") for r in results):
+        raise typer.Exit(code=1)
 
 
 @hub_app.command("uninstall-host")
@@ -1408,6 +1414,21 @@ def run_doctor(hub_dir: str | Path | None = None) -> dict[str, Any]:
                 "required": False,
             }
         )
+
+    if wired:
+        native_conflicts = hub_hosts.hosts_native_memory_conflicts(wired)
+        if native_conflicts:
+            checks.append(
+                {
+                    "name": "Native memory",
+                    "status": "warn",
+                    "detail": "; ".join(
+                        f"{h}: {msg}" for h, msg in native_conflicts.items()
+                    )
+                    + " — run `memhub install-host --exclusive`",
+                    "required": False,
+                }
+            )
 
     ok = not any(c["required"] and c["status"] == "fail" for c in checks)
     return {

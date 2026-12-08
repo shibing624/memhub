@@ -36,6 +36,8 @@ memhub install-host
 memhub install-host claude-code
 memhub install-host codex
 memhub install-host cursor
+# 如希望由 memhub 独占长期记忆，避免与宿主内置记忆双写和重复注入，可加 --exclusive：
+memhub install-host --exclusive
 # 支持：claude-code | codex | cursor | agentica | hermes | codebuddy | opencode | workbuddy | kimi-cli | kimi-code | dsh | trae | zcode | qoder | copilot | kiro | cline | pi | openclaw
 # 也可以一键接入全部：memhub install-host all
 
@@ -287,7 +289,7 @@ memhub serve（唯一写者）
 
 - Core 只监听 `127.0.0.1:8765`，启动时自动生成 `runtime-token` 并发布 `runtime.json`，同机的 CLI、MCP 和 Hook 自动发现，不需要配置。
 - Bearer Token 只保存在权限为 `0600` 的 `~/.memhub/runtime-token`，不会复制到各宿主的配置里。
-- `install-host` 会安装 MCP、Skill，以及该工具可用的 capture / recall Hook。改写 YAML 配置（Agentica、Hermes）时保留原有注释、引号与缩进；`uninstall-host` 后文件恢复原样。
+- `install-host` 会安装 MCP、Skill，以及该工具可用的 capture / recall Hook。改写 YAML/TOML 配置（Agentica、Hermes、Codex）时保留原有注释、引号与缩进，首次改写前生成 `.memhub-hub.bak` 备份；`uninstall-host` 会移除 MemHub 写入的 Skill、MCP 与 Hook（不自动改回 `--exclusive` 关闭的宿主内置记忆开关）。
 - MemHub 自带的 MCP 服务（`python -m memhub.hub.mcp`，由 `install-host` 写入宿主配置）提供 `memory_search`、`memory_add`、`memory_list`、`memory_update`、`memory_delete`、`conversation_search`、`memory_status`，请求同样发给本机发现的 Core。所有工具已绑定个人 scope，不接收 `user_id`；`memory_add` 返回 `ok=true`（`status` 可能为 `pending`）即写入成功。MCP 不可用时可用等价的 Hub CLI：`recall`、`remember`、`memory-list`、`memory-update`、`memory-delete`、`status`。需要 mcp 2.x（`pip install "memhub[mcp]"`）。
 
 ### 写入流程
@@ -298,7 +300,8 @@ memhub serve（唯一写者）
 - 冷启动可以先 `scan --raw-only`，只存 L0 原文、不调抽取模型；之后 `memhub extract` 在后台补跑抽取，复用已存的 L0。
 - 普通扫描按会话分批写入，`session_id` 带来源前缀，例如 `codex:<session-id>`。
 - Claude Code / Codex / Agentica / CodeBuddy / OpenCode / WorkBuddy 会话里的工具调用随对话一起送达（只用于提取涉及的文件；工具输出不采集），会话的工作目录和 git 分支作为 `workspace_id` / `branch`。Core 据此在对话记忆之外沉淀 procedure 工程经验；`recall` 和 `memhub hook` 的召回 默认返回最多 3 条相关经验，在注入块里标为 `[procedure]`。
-- 各宿主的每轮召回走统一的 `UserPromptSubmit` hook 协议（stdin `prompt`，stdout `hookSpecificOutput.additionalContext`；OpenCode 通过自动加载插件桥接 `chat.message` 与 `session.idle`）；`install-host agentica` 在 `settings.hooks.consumers` 里订阅 `UserPromptSubmit`，召回块与 agentica 内置的 `<memory_recall>` / `<session_recall>` 并存。
+- 各宿主的每轮召回走统一的 `UserPromptSubmit` hook 协议（stdin `prompt`，stdout `hookSpecificOutput.additionalContext`；OpenCode 通过自动加载插件桥接 `chat.message` 与 `session.idle`）；`install-host agentica` 在 `settings.hooks.consumers` 里订阅 `UserPromptSubmit`，如未关闭内置记忆则与 `<memory_recall>` 并存（建议关闭后只保留 `<session_recall>`）。
+- 若希望由 MemHub 独占长期记忆，避免与 Claude Code（Auto Memory）、Codex（`[features] memories`）、Hermes（`memory`/`user_profile`）或 Agentica（`builtin_memory`）的内置记忆双写分叉，可运行 `memhub install-host --exclusive` 一键关闭这些宿主的内置记忆（保留 `AGENTS.md` / `CLAUDE.md` 与单宿主会话检索）；`memhub doctor` 也会对已接入宿主自动提示冲突。
 - Core 以 dual 模式运行时（`memhub serve --mode dual`）自己 `digest()`，一天最多一次。写入队列排空后，距上次成功已满 `--digest-every` 小时（默认 24），并且还有待归纳证据，才跑。`--digest-every 0` 关闭。各台电脑不用自己触发。
 
 ### 多设备复制

@@ -17,11 +17,12 @@ import re
 import shlex
 import shutil
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from ruamel.yaml import YAML
+from ruamel.yaml import YAML, YAMLError
 
 from memhub.hub.config import hub_root
 
@@ -264,6 +265,241 @@ class TomlMcp:
         return path.is_file() and TOML_BEGIN in path.read_text(encoding="utf-8")
 
 
+def _set_toml_section_bool(text: str, section: str, key: str, value: bool) -> str:
+    """Update or insert ``key = true/false`` (dotted top-level or ``[section]``), preserving comments."""
+    literal = "true" if value else "false"
+    sec_pat = rf"""(?:{re.escape(section)}|"{re.escape(section)}"|'{re.escape(section)}')"""
+    key_pat = rf"""(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')"""
+    lines = text.splitlines(keepends=True)
+    header_re = re.compile(rf"^[ \t]*\[[ \t]*{sec_pat}[ \t]*\][ \t]*(?:#.*)?$")
+    any_header_re = re.compile(r"^[ \t]*\[.*\]")
+    dotted_re = re.compile(rf"^([ \t]*{sec_pat}[ \t]*\.[ \t]*{key_pat}[ \t]*=[ \t]*)([^#\r\n]*?)([ \t]*(?:#.*)?)$")
+    key_re = re.compile(rf"^([ \t]*{key_pat}[ \t]*=[ \t]*)([^#\r\n]*?)([ \t]*(?:#.*)?)$")
+
+    # Top-level dotted key (e.g. ``features.memories = true``) cannot coexist with ``[features]``.
+    for idx, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if any_header_re.match(stripped):
+            break
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[: len(line) - len(eol)]
+        m = dotted_re.match(body)
+        if m:
+            lines[idx] = f"{m.group(1)}{literal}{m.group(3)}{eol}"
+            return "".join(lines)
+
+    sec_start: int | None = None
+    sec_end = len(lines)
+    for idx, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if sec_start is None:
+            if header_re.match(stripped):
+                sec_start = idx
+        elif any_header_re.match(stripped):
+            sec_end = idx
+            break
+
+    if sec_start is None:
+        sep = "\n" if text and not text.endswith("\n") else ""
+        block = f"[{section}]\n{key} = {literal}\n"
+        return f"{text}{sep}\n{block}" if text else block
+
+    for idx in range(sec_start + 1, sec_end):
+        line = lines[idx]
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[: len(line) - len(eol)]
+        m = key_re.match(body)
+        if m:
+            lines[idx] = f"{m.group(1)}{literal}{m.group(3)}{eol}"
+            return "".join(lines)
+
+    insert_at = sec_end
+    while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] = lines[insert_at - 1] + "\n"
+    lines.insert(insert_at, f"{key} = {literal}\n")
+    return "".join(lines)
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _ensure_dict(mapping: dict[str, Any], key: str) -> dict[str, Any]:
+    val = mapping.get(key)
+    if not isinstance(val, dict):
+        val = {}
+        mapping[key] = val
+    return val
+
+
+class _ClaudeNativeMemory:
+    rel = ".claude/settings.json"
+
+    def conflict(self, home: Path) -> str | None:
+        path = home / self.rel
+        data = _load_json(path) if path.is_file() else {}
+        env = _as_dict(data.get("env"))
+        env_flag = str(env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "")).strip().lower()
+        if env_flag in ("1", "true"):
+            return None
+        if env_flag in ("0", "false"):
+            return f"env.CLAUDE_CODE_DISABLE_AUTO_MEMORY={env.get('CLAUDE_CODE_DISABLE_AUTO_MEMORY')!r} forces Auto Memory on in ~/{self.rel}"
+        if data.get("autoMemoryEnabled") is False:
+            return None
+        return f"autoMemoryEnabled is not false in ~/{self.rel} (Claude Code Auto Memory active)"
+
+    def disable(self, home: Path) -> tuple[bool, Path]:
+        path = home / self.rel
+        data = _load_json(path)
+        if self.conflict(home) is None:
+            return False, path
+        env = data.get("env")
+        if isinstance(env, dict) and str(env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "")).strip().lower() in ("0", "false"):
+            del env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]
+        data["autoMemoryEnabled"] = False
+        _dump_json(path, data)
+        return True, path
+
+
+class _CodexNativeMemory:
+    rel = ".codex/config.toml"
+
+    def conflict(self, home: Path) -> str | None:
+        path = home / self.rel
+        if not path.is_file():
+            return None
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        features = _as_dict(cfg.get("features"))
+        if features.get("memories") is not True:
+            # [memories] sub-keys only take effect when [features].memories = true.
+            return None
+        mem = _as_dict(cfg.get("memories"))
+        if mem.get("use_memories") is False and mem.get("generate_memories") is False:
+            return None
+        return f"[features] memories = true in ~/{self.rel}"
+
+    def disable(self, home: Path) -> tuple[bool, Path]:
+        path = home / self.rel
+        if self.conflict(home) is None:
+            return False, path
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        updated = _set_toml_section_bool(text, "features", "memories", False)
+        parsed = tomllib.loads(updated)
+        if (parsed.get("features") or {}).get("memories") is not False:
+            raise ValueError(f"failed to disable [features].memories in {path}")
+        _write(path, updated)
+        return True, path
+
+
+class _HermesNativeMemory:
+    rel = ".hermes/config.yaml"
+
+    def conflict(self, home: Path) -> str | None:
+        path = home / self.rel
+        data = _load_yaml(path) if path.is_file() else {}
+        mem = _as_dict(data.get("memory"))
+        if mem.get("provider") == "memhub":
+            return None
+        if mem.get("memory_enabled") is False and mem.get("user_profile_enabled") is False:
+            return None
+        return f"built-in memory/user_profile enabled in ~/{self.rel}"
+
+    def disable(self, home: Path) -> tuple[bool, Path]:
+        path = home / self.rel
+        if self.conflict(home) is None:
+            return False, path
+        data = _load_yaml(path)
+        mem_cfg = _ensure_dict(data, "memory")
+        mem_cfg["memory_enabled"] = False
+        mem_cfg["user_profile_enabled"] = False
+        _dump_yaml(path, data)
+        return True, path
+
+
+class _AgenticaNativeMemory:
+    rel = ".agentica/config.yaml"
+
+    @staticmethod
+    def _active_profile(data: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        active = data.get("active_profile")
+        profiles = _as_dict(data.get("profiles"))
+        if isinstance(active, str) and isinstance(profiles.get(active), dict):
+            return active, profiles[active]
+        return "", None
+
+    def conflict(self, home: Path) -> str | None:
+        path = home / self.rel
+        data = _load_yaml(path) if path.is_file() else {}
+        settings = _as_dict(data.get("settings"))
+        issues: list[str] = []
+        if settings.get("builtin_memory") is not False:
+            issues.append("settings.builtin_memory is not false")
+        active, profile = self._active_profile(data)
+        if profile is not None and (
+            profile.get("builtin_memory") is True
+            or profile.get("enable_long_term_memory") is True
+        ):
+            issues.append(f"profile {active!r} enables builtin_memory")
+        if not issues:
+            return None
+        return f"{', '.join(issues)} in ~/{self.rel}"
+
+    def disable(self, home: Path) -> tuple[bool, Path]:
+        path = home / self.rel
+        if self.conflict(home) is None:
+            return False, path
+        data = _load_yaml(path)
+        settings = _ensure_dict(data, "settings")
+        settings["builtin_memory"] = False
+        _, profile = self._active_profile(data)
+        if profile is not None:
+            if profile.get("builtin_memory") is True:
+                profile["builtin_memory"] = False
+            if profile.get("enable_long_term_memory") is True:
+                profile["enable_long_term_memory"] = False
+        _dump_yaml(path, data)
+        return True, path
+
+
+_NATIVE_MEMORY = {
+    "claude-code": _ClaudeNativeMemory(),
+    "codex": _CodexNativeMemory(),
+    "hermes": _HermesNativeMemory(),
+    "agentica": _AgenticaNativeMemory(),
+}
+
+
+def hosts_native_memory_conflicts(
+    hosts: list[str] | None = None, *, home: Path | None = None
+) -> dict[str, str]:
+    """Return ``{host: detail}`` for wired hosts whose built-in memory overlaps with memhub."""
+    home = home or Path.home()
+    targets = list(_NATIVE_MEMORY) if hosts is None else hosts
+    conflicts: dict[str, str] = {}
+    for host in targets:
+        adapter = _NATIVE_MEMORY.get(host)
+        if adapter is None:
+            continue
+        try:
+            msg = adapter.conflict(home)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError, YAMLError) as exc:
+            conflicts[host] = f"cannot parse ~/{adapter.rel} ({type(exc).__name__})"
+            continue
+        if msg:
+            conflicts[host] = msg
+    return conflicts
+
+
+def disable_host_native_memory(host: str, *, home: Path | None = None) -> tuple[bool, Path | None]:
+    """Disable the host's redundant built-in memory when supported; returns ``(changed, path)``."""
+    adapter = _NATIVE_MEMORY.get(host)
+    if adapter is None:
+        return False, None
+    return adapter.disable(home or Path.home())
+
+
 class AgenticaHooks:
     """``settings.hooks.consumers`` in ~/.agentica/config.yaml: one consumer that
     recalls on ``UserPromptSubmit`` and captures on run end across CLI and Gateway
@@ -281,7 +517,7 @@ class AgenticaHooks:
 
     def install(self, path: Path, launch: Launch) -> None:
         data = _load_yaml(path)
-        hooks = data.setdefault("settings", {}).setdefault("hooks", {})
+        hooks = _ensure_dict(_ensure_dict(data, "settings"), "hooks")
         hooks["enabled"] = True
         consumers = [c for c in hooks.get("consumers") or [] if not self._ours(c)]
         consumers.append(
@@ -885,7 +1121,11 @@ def _paths(host: str, home: Path) -> tuple[HostSpec, Path]:
 
 
 def install_host(
-    host: str, *, hub_dir: str | Path | None = None, home: Path | None = None
+    host: str,
+    *,
+    hub_dir: str | Path | None = None,
+    home: Path | None = None,
+    exclusive: bool = False,
 ) -> dict[str, Any]:
     home = home or Path.home()
     spec, skill = _paths(host, home)
@@ -908,7 +1148,23 @@ def install_host(
         part.install(home / rel, launch)
         if str(home / rel) not in written:
             written.append(str(home / rel))
-    return {"host": host, "files": written}
+    out: dict[str, Any] = {"host": host, "files": written}
+    if exclusive and host in _NATIVE_MEMORY:
+        try:
+            changed, path = disable_host_native_memory(host, home=home)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError, YAMLError) as exc:
+            out["native_memory_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            out["native_memory_disabled"] = changed
+            if changed and path is not None and str(path) not in written:
+                written.append(str(path))
+    elif not exclusive:
+        warning = hosts_native_memory_conflicts([host], home=home).get(host)
+        if warning:
+            out["native_memory_warning"] = (
+                f"{warning} — run `memhub install-host {host} --exclusive` to disable it"
+            )
+    return out
 
 
 def uninstall_host(host: str, *, home: Path | None = None) -> dict[str, Any]:
