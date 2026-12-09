@@ -72,6 +72,7 @@ memhub install-service
 # 2. 自动探测并接入本机已安装的 AI 工具（卸载用 memhub uninstall-host <工具名>）
 memhub install-host
 # 也可指定单个：memhub install-host claude-code / codex / cursor / agentica / ...
+# 关掉与 MemHub 重叠的宿主内置记忆：memhub install-host --exclusive
 
 # 3.（可选）一键导入本机已有的历史会话
 memhub scan --source all
@@ -188,14 +189,15 @@ embed_api_key: ""  # 向量模型密钥（支持 embed_base_url 自定义网关�
 
 ## News
 
+- [2026/12/09] **v0.2.6**：`memhub doctor` 检查宿主自带记忆是否与 MemHub 冲突；`memhub install-host --exclusive` 可关掉冗余内置记忆。工程经验抽取带上工具执行回执，写入队列增加超时看门狗。详见 [Release-v0.2.6](https://github.com/shibing624/memhub/releases/tag/v0.2.6)。
 - [2026/12/03] **技术论文公开**：发布 [*Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support*](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf)（arXiv 已提交待挂出），并同步更新全量公开基准与线上生产实验数据（详见 [评测数据](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md)）。
 - [2026/11/22] **v0.2.5**：整轮 `<private>` 与 `memhub_excluded_projects` 可排除项目；DeepSeek Harness 可打开自动采集；定时任务和后台回报不再入库；记忆工具返回有字数上限。详见 [Release-v0.2.5](https://github.com/shibing624/memhub/releases/tag/v0.2.5)。
 - [2026/11/12] **v0.2.4**：支持宿主扩展至 18 种；`memhub install-host` 默认自动探测本机已装工具；新增 `memhub doctor` 与预算制渐进披露召回；Agentica 全端采集打通。详见 [Release-v0.2.4](https://github.com/shibing624/memhub/releases/tag/v0.2.4)。
-- [2026/11/03] **v0.2.3**：Cursor 自动采集与提问前注入；新增 `memhub remember`；`memhub ui` 升级浅白主题并优化检索与存储体积。详见 [Release-v0.2.3](https://github.com/shibing624/memhub/releases/tag/v0.2.3)。
 
 <details>
 <summary>更早版本</summary>
 
+- [2026/11/03] **v0.2.3**：Cursor 自动采集与提问前注入；新增 `memhub remember`；`memhub ui` 升级浅白主题并优化检索与存储体积。详见 [Release-v0.2.3](https://github.com/shibing624/memhub/releases/tag/v0.2.3)。
 - [2026/11/02] **v0.2.2**：包名与 CLI 统一升级为 `memhub`；新增可视化管理页 `memhub ui` 与向量压缩同步快照。详见 [Release-v0.2.2](https://github.com/shibing624/memhub/releases/tag/v0.2.2)。
 - [2026/11/01] **v0.2.1**：多设备改为每台本地检索 + 变更日志同步，移除常驻 SSH 隧道。详见 [Release-v0.2.1](https://github.com/shibing624/memhub/releases/tag/v0.2.1)。
 - [2026/10/24] **v0.2.0**：统一对话与 Coding 记忆接口，支持从工具轨迹自动沉淀工程排障经验。详见 [Release-v0.2.0](https://github.com/shibing624/memhub/releases/tag/v0.2.0)。

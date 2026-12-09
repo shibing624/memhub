@@ -72,6 +72,7 @@ memhub install-service
 # 2. Auto-detect and connect AI tools installed on this machine
 memhub install-host
 # Or target one tool: memhub install-host claude-code / codex / cursor / agentica / ...
+# Turn off overlapping built-in host memory: memhub install-host --exclusive
 
 # 3. (Optional) Import existing local session history
 memhub scan --source all
@@ -188,14 +189,15 @@ Feedback and feature requests welcome in [Issues](https://github.com/shibing624/
 
 ## News
 
+- [2026/12/09] **v0.2.6**: `memhub doctor` reports host memory that overlaps MemHub; `memhub install-host --exclusive` turns that built-in memory off. Procedure extraction now sees compact tool receipts, and a stuck write can no longer block the queue. See [Release-v0.2.6](https://github.com/shibing624/memhub/releases/tag/v0.2.6).
 - [2026/12/03] **Technical Paper Released**: Published [*Remembering What Still Holds: Versioned Long-Term Memory for Chat Agents in Deployed Advertising Support*](https://github.com/shibing624/memhub/blob/main/docs/public/Versioned-memory.pdf) (submitted to arXiv, preprint pending), with full benchmark and production A/B results updated in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md).
 - [2026/11/22] **v0.2.5**: Whole-turn `<private>` blocks and `memhub_excluded_projects`; optional DeepSeek Harness live capture; scheduled tasks and background reports stay out of memory; memory tool replies are size-capped. See [Release-v0.2.5](https://github.com/shibing624/memhub/releases/tag/v0.2.5).
 - [2026/11/12] **v0.2.4**: Expanded to 18 AI hosts; `memhub install-host` auto-detects installed tools; added `memhub doctor` and budgeted progressive disclosure; unified Agentica CLI/Web/Desktop/IM capture. See [Release-v0.2.4](https://github.com/shibing624/memhub/releases/tag/v0.2.4).
-- [2026/11/03] **v0.2.3**: Automatic Cursor capture & prompt recall; added `memhub remember`; refreshed light-theme `memhub ui` and compact vector storage. See [Release-v0.2.3](https://github.com/shibing624/memhub/releases/tag/v0.2.3).
 
 <details>
 <summary>Earlier releases</summary>
 
+- [2026/11/03] **v0.2.3**: Automatic Cursor capture & prompt recall; added `memhub remember`; refreshed light-theme `memhub ui` and compact vector storage. See [Release-v0.2.3](https://github.com/shibing624/memhub/releases/tag/v0.2.3).
 - [2026/11/02] **v0.2.2**: Unified package & CLI under `memhub`; launched `memhub ui` dashboard and float16 snapshot sync. See [Release-v0.2.2](https://github.com/shibing624/memhub/releases/tag/v0.2.2).
 - [2026/11/01] **v0.2.1**: Local-first multi-device change-log sync, removing persistent SSH tunnels. See [Release-v0.2.1](https://github.com/shibing624/memhub/releases/tag/v0.2.1).
 - [2026/10/24] **v0.2.0**: Unified chat and coding memory APIs with automatic procedure distillation from tool traces. See [Release-v0.2.0](https://github.com/shibing624/memhub/releases/tag/v0.2.0).
