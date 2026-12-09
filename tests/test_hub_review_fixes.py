@@ -552,3 +552,191 @@ async def test_write_timeout_after_persist_replays_idempotently(
     assert len(raws) == 2
     assert len(facts) == len(done_add["result"]["extra_node_ids"])
     await core.aclose()
+
+
+def test_hook_recall_dedups_within_window_and_resets_after_compact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub_dir = tmp_path / "hub"
+    transcript = tmp_path / "sess.jsonl"
+    transcript.write_text('{"type": "user", "content": "hi"}\n', encoding="utf-8")
+
+    recall_payload: dict[str, Any] = {
+        "memories": {
+            "profile": [
+                {
+                    "memory_id": "prof-1",
+                    "content": "回复用简体中文",
+                    "category": "profile",
+                    "score": 0.9,
+                }
+            ],
+            "proactive": [],
+            "normal": [
+                {
+                    "memory_id": "fact-1",
+                    "content": "测试命令用 pytest",
+                    "category": "fact",
+                    "score": 0.8,
+                }
+            ],
+            "procedures": [
+                {
+                    "memory_id": "proc-1",
+                    "content": "如何跑回归\n运行 pytest -q",
+                    "category": "fact",
+                    "kind": "procedure",
+                    "score": 0.25,
+                    "procedure": {"task": "如何跑回归", "solution": "运行 pytest -q"},
+                }
+            ],
+        },
+        "project_view": {
+            "conventions": [
+                {"memory_id": "rule-1", "content": "默认用 bash 写脚本"},
+            ],
+            "procedures": [
+                {
+                    "memory_id": "proc-1",
+                    "kind": "procedure",
+                    "procedure": {"task": "如何跑回归", "solution": "运行 pytest -q"},
+                }
+            ],
+        },
+        "conversations": [],
+    }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def recall(self, **_kw: Any) -> dict[str, Any]:
+            return json.loads(json.dumps(recall_payload))
+
+    monkeypatch.setattr(cli_hub, "make_client", lambda _hub_dir: FakeClient())
+
+    payload_base = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "s-window",
+        "transcript_path": str(transcript),
+        "prompt": "怎么跑测试？",
+        "cwd": str(tmp_path),
+    }
+
+    emitted: list[str] = []
+    monkeypatch.setattr(cli_hub.typer, "echo", lambda text: emitted.append(text))
+
+    # Turn 1: full project view + profile + normal + procedure-index injected.
+    cli_hub._recall(payload_base, 8, str(hub_dir), "agentica")
+    assert len(emitted) == 1
+    ctx1 = json.loads(emitted[-1])["hookSpecificOutput"]["additionalContext"]
+    assert "默认用 bash 写脚本" in ctx1
+    assert "回复用简体中文" in ctx1
+    assert "测试命令用 pytest" in ctx1
+    assert "[procedure-index id=proc-1]" in ctx1
+
+    # Turn 2 (same window, unchanged items): nothing redundant is emitted.
+    emitted.clear()
+    transcript.write_text(
+        transcript.read_text(encoding="utf-8") + '{"type": "assistant", "content": "ok"}\n',
+        encoding="utf-8",
+    )
+    cli_hub._recall({**payload_base, "prompt": "下一步做什么？"}, 8, str(hub_dir), "agentica")
+    assert emitted == []
+
+    # Turn 3: proc-1 matches strongly enough to expand in full -> full body IS emitted,
+    # while already-injected rule/profile/fact stay suppressed.
+    recall_payload["memories"]["procedures"][0]["score"] = 0.75
+    cli_hub._recall({**payload_base, "prompt": "给我完整回归步骤"}, 8, str(hub_dir), "agentica")
+    assert len(emitted) == 1
+    ctx3 = json.loads(emitted[-1])["hookSpecificOutput"]["additionalContext"]
+    assert "运行 pytest -q" in ctx3
+    assert "默认用 bash 写脚本" not in ctx3
+    assert "回复用简体中文" not in ctx3
+
+    # Turn 4: after a compact_boundary is appended, full context is eligible again.
+    emitted.clear()
+    transcript.write_text(
+        transcript.read_text(encoding="utf-8") + '{"type": "compact_boundary"}\n',
+        encoding="utf-8",
+    )
+    cli_hub._recall({**payload_base, "prompt": "压缩后继续"}, 8, str(hub_dir), "agentica")
+    assert len(emitted) == 1
+    ctx4 = json.loads(emitted[-1])["hookSpecificOutput"]["additionalContext"]
+    assert "默认用 bash 写脚本" in ctx4
+    assert "回复用简体中文" in ctx4
+
+
+async def test_hub_recall_filters_stale_intentions_unless_opted_in(
+    tmp_path: Path, fake_embed, fake_llm, fake_jev
+) -> None:
+    core = _core(tmp_path, fake_embed, fake_llm, fake_jev)
+    now = int(time.time())
+    stale_node = MemoryNode(
+        node_id="intent-stale",
+        content="用户打算再连一次 gpu4 的 tmux",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        layer=Layer.L1_FACT,
+        kind="intention",
+        memory_at=now - 10 * 86400,
+        embedding=await fake_embed.embed("tmux gpu4"),
+    )
+    fresh_node = MemoryNode(
+        node_id="intent-fresh",
+        content="用户今天准备压测 gpu4",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        layer=Layer.L1_FACT,
+        kind="intention",
+        memory_at=now - 3600,
+        embedding=await fake_embed.embed("tmux gpu4"),
+    )
+    fact_node = MemoryNode(
+        node_id="fact-tmux",
+        content="gpu4 的 tmux 会话名是 gpu4",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        layer=Layer.L1_FACT,
+        kind="fact",
+        memory_at=now - 30 * 86400,
+        embedding=await fake_embed.embed("tmux gpu4"),
+    )
+    core.factory.vector.upsert([stale_node, fresh_node, fact_node])
+
+    app = create_hub_app(api_key="tok", hub_dir=tmp_path / "hub", client=core)
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub") as http:
+            r_default = await http.post(
+                "/v1/hub/recall",
+                json={"query": "tmux gpu4", "limit": 5, "raw_limit": 0, "procedure_limit": 0},
+                headers={"Authorization": "Bearer tok"},
+            )
+            assert r_default.status_code == 200
+            ids_default = [m["memory_id"] for m in r_default.json()["memories"]["normal"]]
+            assert "intent-stale" not in ids_default
+            assert "intent-fresh" in ids_default
+            assert "fact-tmux" in ids_default
+
+            r_with_stale = await http.post(
+                "/v1/hub/recall",
+                json={
+                    "query": "tmux gpu4",
+                    "limit": 5,
+                    "raw_limit": 0,
+                    "procedure_limit": 0,
+                    "include_stale_intentions": True,
+                },
+                headers={"Authorization": "Bearer tok"},
+            )
+            assert r_with_stale.status_code == 200
+            ids_all = [m["memory_id"] for m in r_with_stale.json()["memories"]["normal"]]
+            assert "intent-stale" in ids_all
+    await core.aclose()

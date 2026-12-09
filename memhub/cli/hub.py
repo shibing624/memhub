@@ -82,6 +82,9 @@ PROCEDURE_FULL_SCORE = 0.40
 MAX_FULL_PROCEDURES = 2
 HUB_INJECT_MAX_CHARS = 3000
 HUB_INJECT_MAX_LINES = 120
+# Window dedup fallback TTL when the host hook payload carries no transcript path.
+HOOK_RECALL_FALLBACK_TTL_SECONDS = 1800
+HOOK_RECALL_MAX_TOKENS = 2000
 # A prompt hook waits for recall before every turn; past this it is felt.
 RECALL_WARN_SECONDS = 3.0
 RECALL_WARN_WINDOW = 5
@@ -645,6 +648,142 @@ def _with_local_drift(items: list[dict], workspace: str | None) -> list[dict]:
     return out
 
 
+def _item_dedup_token(item: dict[str, Any], *, prefix: str = "full") -> str | None:
+    mid = str(item.get("memory_id") or item.get("id") or "").strip()
+    if not mid:
+        return None
+    content = str(item.get("content") or "")
+    if prefix == "proc-idx":
+        proc = item.get("procedure") if isinstance(item.get("procedure"), dict) else {}
+        content = str(proc.get("task") or content)
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}:{mid}:{digest}"
+
+
+def _hook_recall_state_path(hub_dir: str | None, source: str, session_id: str) -> Path:
+    key = hashlib.sha256(f"{source}:{session_id}".encode("utf-8")).hexdigest()[:24]
+    return hub_root(hub_dir) / "hook-recall" / f"{key}.json"
+
+
+def _scan_for_compact_boundary(path: Path, start: int, end: int) -> bool:
+    """Check newly appended transcript bytes for a compact_boundary marker."""
+    if end <= start:
+        return False
+    overlap = 64
+    read_from = max(0, start - overlap)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(read_from)
+            remaining = end - read_from
+            tail = b""
+            while remaining > 0:
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                window = tail + chunk
+                if b'"compact_boundary"' in window:
+                    return True
+                tail = window[-overlap:]
+    except OSError:
+        return True
+    return False
+
+
+def _load_hook_recall_state(
+    hub_dir: str | None,
+    source: str,
+    payload: dict[str, Any],
+    *,
+    now: float | None = None,
+) -> tuple[set[str], dict[str, Any]]:
+    """Load window-scoped seen tokens for this hook session, resetting on compact."""
+    session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+    if not session_id:
+        return set(), {}
+    ts_now = int(time.time() if now is None else now)
+    raw_tp = payload.get("transcript_path") or payload.get("transcriptPath")
+    transcript = Path(str(raw_tp)).expanduser() if raw_tp else None
+    state_path = _hook_recall_state_path(hub_dir, source, session_id)
+    saved: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                saved = loaded
+        except (OSError, json.JSONDecodeError):
+            saved = {}
+
+    seen = set(str(t) for t in (saved.get("tokens") or []) if t)
+    meta: dict[str, Any] = {"state_path": state_path, "updated_at": ts_now}
+
+    if transcript is not None and transcript.is_file():
+        try:
+            size = transcript.stat().st_size
+        except OSError:
+            size = -1
+        meta["transcript_path"] = str(transcript)
+        meta["transcript_offset"] = max(0, size)
+        prev_path = str(saved.get("transcript_path") or "")
+        prev_offset = int(saved.get("transcript_offset") or 0)
+        if size < 0 or prev_path != str(transcript) or size < prev_offset:
+            seen = set()
+        elif _scan_for_compact_boundary(transcript, prev_offset, size):
+            seen = set()
+    else:
+        prev_at = int(saved.get("updated_at") or 0)
+        if not prev_at or (ts_now - prev_at) > HOOK_RECALL_FALLBACK_TTL_SECONDS:
+            seen = set()
+    return seen, meta
+
+
+def _save_hook_recall_state(
+    meta: dict[str, Any], seen: set[str], emitted: set[str]
+) -> None:
+    state_path = meta.get("state_path")
+    if not isinstance(state_path, Path):
+        return
+    merged = list(dict.fromkeys([*seen, *emitted]))[-HOOK_RECALL_MAX_TOKENS:]
+    record: dict[str, Any] = {
+        "tokens": merged,
+        "updated_at": meta.get("updated_at") or int(time.time()),
+    }
+    if "transcript_path" in meta:
+        record["transcript_path"] = meta["transcript_path"]
+        record["transcript_offset"] = meta["transcript_offset"]
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_name(f".{state_path.name}.tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(state_path)
+    except OSError:
+        pass
+
+
+def _compact_procedure_flags(
+    items: list[dict[str, Any]],
+    *,
+    procedure_full_score: float,
+    max_full_procedures: int,
+) -> list[bool]:
+    flags: list[bool] = []
+    full_procs = 0
+    for it in items:
+        compact = False
+        if procedure_full_score > 0.0 or max_full_procedures >= 0:
+            score = float(it.get("score") or 0.0)
+            if max_full_procedures == 0:
+                compact = True
+            elif max_full_procedures > 0 and full_procs >= max_full_procedures:
+                compact = True
+            elif procedure_full_score > 0.0 and score < procedure_full_score:
+                compact = True
+            if not compact:
+                full_procs += 1
+        flags.append(compact)
+    return flags
+
+
 def build_hub_prompt_context(
     result: dict[str, Any],
     prompt: str,
@@ -655,6 +794,8 @@ def build_hub_prompt_context(
     max_chars: int | None = None,
     max_lines: int | None = None,
     procedure_full_score: float | None = None,
+    seen_tokens: set[str] | None = None,
+    emitted_tokens: set[str] | None = None,
 ) -> str:
     """Budgeted progressive-disclosure context: project view + dynamic recall + novel L0."""
     policy = result.get("inject_policy") if isinstance(result.get("inject_policy"), dict) else {}
@@ -683,6 +824,26 @@ def build_hub_prompt_context(
         )
         for k, v in raw_memories.items()
     }
+    seen_set = seen_tokens or set()
+    if seen_set:
+        for group in ("profile", "proactive", "normal"):
+            memories[group] = [
+                it
+                for it in (memories.get(group) or [])
+                if not (
+                    isinstance(it, dict)
+                    and (_item_dedup_token(it, prefix="full") in seen_set)
+                )
+            ]
+        if isinstance(memories.get("procedures"), list):
+            memories["procedures"] = [
+                it
+                for it in memories["procedures"]
+                if not (
+                    isinstance(it, dict)
+                    and (_item_dedup_token(it, prefix="full") in seen_set)
+                )
+            ]
     raw_view = result.get("project_view")
     project_view: dict[str, Any] | None = None
     if isinstance(raw_view, dict):
@@ -690,6 +851,26 @@ def build_hub_prompt_context(
             **raw_view,
             "procedures": _with_local_drift(raw_view.get("procedures") or [], workspace),
         }
+        if seen_set:
+            project_view["conventions"] = [
+                it
+                for it in (project_view.get("conventions") or [])
+                if not (
+                    isinstance(it, dict)
+                    and (_item_dedup_token(it, prefix="full") in seen_set)
+                )
+            ]
+            project_view["procedures"] = [
+                it
+                for it in (project_view.get("procedures") or [])
+                if not (
+                    isinstance(it, dict)
+                    and (
+                        _item_dedup_token(it, prefix="proc-idx") in seen_set
+                        or _item_dedup_token(it, prefix="full") in seen_set
+                    )
+                )
+            ]
 
     # Decide the complete items that fit, then dedupe the project view against
     # only those survivors. Dropping a trailing recall item must put a project
@@ -718,18 +899,33 @@ def build_hub_prompt_context(
     mem_block = ""
     curated = ""
     for _ in range(64):
+        round_memories = working_memories
+        if seen_set and working_memories.get("procedures"):
+            procs = [it for it in working_memories["procedures"] if isinstance(it, dict)]
+            flags = _compact_procedure_flags(
+                procs,
+                procedure_full_score=proc_threshold,
+                max_full_procedures=chosen_full_procs,
+            )
+            kept_procs = [
+                it
+                for it, is_compact in zip(procs, flags)
+                if not (is_compact and _item_dedup_token(it, prefix="proc-idx") in seen_set)
+            ]
+            round_memories = {**working_memories, "procedures": kept_procs}
         view_block, view_ids = format_project_view(
             project_view,
-            exclude_ids=_kept_ids(working_memories),
+            exclude_ids=_kept_ids(round_memories),
             max_chars=view_budget if project_view else 0,
         )
         mem_block = format_memories(
-            working_memories,
+            round_memories,
             procedure_full_score=proc_threshold,
             max_full_procedures=chosen_full_procs,
         ).strip()
         curated = "\n\n".join(b for b in (view_block, mem_block) if b).strip()
         if _within(curated):
+            working_memories = round_memories
             break
         if chosen_full_procs > 0:
             chosen_full_procs = 0 if chosen_full_procs == 1 else 1
@@ -759,6 +955,10 @@ def build_hub_prompt_context(
         for item in project_view.get("conventions") or []:
             mid = str(item.get("memory_id") or item.get("id") or "")
             if mid in view_ids:
+                if emitted_tokens is not None:
+                    tok = _item_dedup_token(item, prefix="full")
+                    if tok:
+                        emitted_tokens.add(tok)
                 text = str(item.get("content") or "").strip()
                 sids = [item.get("source_node_id"), *(item.get("source_ids") or [])]
                 for sid in dict.fromkeys(str(s) for s in sids if s and text):
@@ -766,13 +966,40 @@ def build_hub_prompt_context(
         for item in project_view.get("procedures") or []:
             mid = str(item.get("memory_id") or item.get("id") or "")
             if mid in view_ids:
+                if emitted_tokens is not None:
+                    tok = _item_dedup_token(item, prefix="proc-idx")
+                    if tok:
+                        emitted_tokens.add(tok)
                 proc = item.get("procedure") if isinstance(item.get("procedure"), dict) else {}
                 text = str(proc.get("task") or "").strip()
                 sids = [item.get("source_node_id"), *(item.get("source_ids") or [])]
                 for sid in dict.fromkeys(str(s) for s in sids if s and text):
                     covered.setdefault(sid, []).append(text)
+    if emitted_tokens is not None:
+        for group in ("profile", "proactive", "normal"):
+            for item in working_memories.get(group) or []:
+                if isinstance(item, dict):
+                    tok = _item_dedup_token(item, prefix="full")
+                    if tok:
+                        emitted_tokens.add(tok)
+        procs = [it for it in (working_memories.get("procedures") or []) if isinstance(it, dict)]
+        flags = _compact_procedure_flags(
+            procs,
+            procedure_full_score=proc_threshold,
+            max_full_procedures=chosen_full_procs,
+        )
+        for item, is_compact in zip(procs, flags):
+            tok = _item_dedup_token(item, prefix="proc-idx" if is_compact else "full")
+            if tok:
+                emitted_tokens.add(tok)
 
     conversations = result.get("conversations") or []
+    if seen_set and conversations:
+        conversations = [
+            item
+            for item in conversations
+            if not (isinstance(item, dict) and (_item_dedup_token(item, prefix="conv") in seen_set))
+        ]
     if conversations:
         turns = sorted(conversations, key=lambda item: item.get("memory_at") or 0)
         header = "历史对话（从旧到新，同一件事以最新的为准）：\n"
@@ -787,6 +1014,7 @@ def build_hub_prompt_context(
             else 0
         )
         candidate_excerpts: list[str] = []
+        candidate_items: list[dict[str, Any]] = []
         for item in turns:
             if rem_chars <= 40:
                 break
@@ -815,6 +1043,7 @@ def build_hub_prompt_context(
                 snippet = source_excerpt(raw_text, prompt, [], per_turn_cap)
             if snippet.strip():
                 candidate_excerpts.append(f"- {_when(item)}{snippet.strip()}")
+                candidate_items.append(item)
 
         if candidate_excerpts:
             if char_cap > 0 or line_cap > 0:
@@ -832,8 +1061,14 @@ def build_hub_prompt_context(
                     used_chars += c_cost
                     used_lines += l_cost
                 kept_indices.reverse()
+                candidate_items = [candidate_items[i] for i in kept_indices]
                 candidate_excerpts = [candidate_excerpts[i] for i in kept_indices]
             if candidate_excerpts:
+                if emitted_tokens is not None:
+                    for item in candidate_items:
+                        tok = _item_dedup_token(item, prefix="conv")
+                        if tok:
+                            emitted_tokens.add(tok)
                 raw = "\n".join(candidate_excerpts)
                 curated = f"{curated}\n\n{header}{raw}".strip()
 
@@ -863,7 +1098,16 @@ def _recall(payload: dict[str, Any], limit: int, hub_dir: str | None, source: st
     result = asyncio.run(search())
     if result.get("skipped") == "excluded":
         return
-    context = build_hub_prompt_context(result, prompt, workspace=canonical_workspace(workspace) or None)
+    seen_tokens, state_meta = _load_hook_recall_state(hub_dir, source, payload)
+    emitted_tokens: set[str] = set()
+    context = build_hub_prompt_context(
+        result,
+        prompt,
+        workspace=canonical_workspace(workspace) or None,
+        seen_tokens=seen_tokens,
+        emitted_tokens=emitted_tokens,
+    )
+    _save_hook_recall_state(state_meta, seen_tokens, emitted_tokens)
     output: dict[str, Any] = {}
     if source == "claude-code" and settings.hub_privacy_hint:
         output["systemMessage"] = "用 <private>…</private> 排除片段；包住整条提问则不记本轮。"

@@ -61,7 +61,7 @@ from memhub.retrieval.telemetry import (
     capture_recall_timing,
     record_cache_rebuild,
 )
-from memhub.sdk_models import SearchMemories
+from memhub.sdk_models import MemoryItem, SearchMemories
 from memhub.types import Layer, MemoryNode, MemoryStatus
 
 HUB_USER_ID = "default"
@@ -93,6 +93,23 @@ HUB_RECALL_MIN_SCORE = 0.2
 # Profile items (who the user is, how they want the work done) are recalled as
 # their own group and for every project.
 HUB_RECALL_PROFILE_LIMIT = 3
+# One-off intentions without a future valid_until older than this are dropped
+# from Hub prompt recall so transient plans ("attach tmux") stop crowding out
+# durable facts/rules weeks later.
+HUB_STALE_INTENTION_SECONDS = 86400
+
+
+def _is_stale_intention(item: MemoryItem, now: float) -> bool:
+    if item.category != "intention":
+        return False
+    if item.valid_until is not None and item.valid_until > now:
+        return False
+    ts = item.memory_at or item.gmt_created
+    return ts is not None and (now - ts) > HUB_STALE_INTENTION_SECONDS
+
+
+def _drop_stale_intentions(items: list[MemoryItem], now: float) -> list[MemoryItem]:
+    return [item for item in items if not _is_stale_intention(item, now)]
 
 
 class HubRecallRequest(BaseModel):
@@ -103,6 +120,7 @@ class HubRecallRequest(BaseModel):
     procedure_limit: int = 3
     # The project the prompt comes from; evidence is limited to its sessions.
     workspace: str | None = None
+    include_stale_intentions: bool = False
 
 
 class HubLogExport(BaseModel):
@@ -874,12 +892,18 @@ def create_hub_app(
             )
         scope = sessions or None
         if body.limit > 0 or body.procedure_limit > 0:
+            now = time.time()
+            search_limit = (
+                min(max(body.limit * 2, body.limit + 4), 50)
+                if (body.limit > 0 and not body.include_stale_intentions)
+                else body.limit
+            )
             memories = (
                 await core_client.search(
                     query=body.query,
                     user_id=HUB_USER_ID,
                     agent_ids=[""],
-                    limit=body.limit,
+                    limit=search_limit,
                     procedure_limit=body.procedure_limit,
                     procedure_min_score=HUB_RECALL_MIN_SCORE,
                     profile_limit=0 if scope else HUB_RECALL_PROFILE_LIMIT,
@@ -888,6 +912,9 @@ def create_hub_app(
                     session_ids=scope,
                 )
             ).memories
+            if not body.include_stale_intentions:
+                memories.normal = _drop_stale_intentions(memories.normal, now)[: body.limit]
+                memories.proactive = _drop_stale_intentions(memories.proactive, now)
             if scope:
                 # The profile holds for every project. Another project's fact comes
                 # in only when it matches better than anything of this project: the
@@ -898,7 +925,7 @@ def create_hub_app(
                         query=body.query,
                         user_id=HUB_USER_ID,
                         agent_ids=[""],
-                        limit=body.limit,
+                        limit=search_limit,
                         procedure_limit=0,
                         profile_limit=HUB_RECALL_PROFILE_LIMIT,
                         min_score=HUB_RECALL_MIN_SCORE,
@@ -906,13 +933,18 @@ def create_hub_app(
                     )
                 ).memories
                 memories.profile = wider.profile
+                wider_normal = (
+                    wider.normal
+                    if body.include_stale_intentions
+                    else _drop_stale_intentions(wider.normal, now)
+                )
                 best = max((item.score for item in memories.normal), default=0.0)
                 seen = {item.memory_id for item in memories.normal}
                 memories.normal = sorted(
                     memories.normal
                     + [
                         item
-                        for item in wider.normal
+                        for item in wider_normal
                         if item.memory_id not in seen and item.score > best
                     ],
                     key=lambda item: item.score,
