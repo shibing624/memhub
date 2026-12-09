@@ -54,6 +54,9 @@ _SEQ_WIDTH = 12
 # Applied log entries this store lets stand on the target before folding them
 # into a snapshot: roughly the write volume of a few weeks of use.
 COMPACT_AFTER = 400
+# Keep every snapshot file comfortably under GitHub's 100 MiB single-file limit
+# by splitting oversized snapshots into <=32 MiB JSON parts.
+SNAPSHOT_SPLIT_BYTES = 32 * 1024 * 1024
 
 
 class SyncError(RuntimeError):
@@ -198,6 +201,19 @@ class DirBackend:
         snap = self._manifest["snapshot"]
         if snap is None:
             return None
+        if "parts" in snap:
+            merged: dict[str, Any] = {
+                "epoch": snap["epoch"],
+                "base": snap["base"],
+                "nodes": [],
+                "tombstones": [],
+                "edges": [],
+            }
+            for rel in snap["parts"]:
+                part = json.loads((self.root / rel).read_text(encoding="utf-8"))
+                for key in ("nodes", "tombstones", "edges"):
+                    merged[key].extend(part.get(key) or ())
+            return {"epoch": snap["epoch"], "base": snap["base"], "state": merged}
         state = json.loads((self.root / snap["path"]).read_text(encoding="utf-8"))
         return {"epoch": snap["epoch"], "base": snap["base"], "state": state}
 
@@ -208,17 +224,36 @@ class DirBackend:
         still sees the old manifest finds every entry it may ask for (removal
         only touches entries the new snapshot covers, after the switch).
         """
-        path = f"snapshot/state-{state['epoch']:06d}.json"
-        target = self.root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _write_json(target, state)
-        self._manifest = {
-            **self._manifest,
-            "snapshot": {"epoch": state["epoch"], "base": state["base"], "path": path},
-        }
+        snap_dir = self.root / "snapshot"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        raw_text = json.dumps(state, ensure_ascii=False)
+        if len(raw_text.encode("utf-8")) <= SNAPSHOT_SPLIT_BYTES:
+            path = f"snapshot/state-{state['epoch']:06d}.json"
+            _write_text(self.root / path, raw_text)
+            keep_names = {Path(path).name}
+            snap_meta: dict[str, Any] = {
+                "epoch": state["epoch"],
+                "base": state["base"],
+                "path": path,
+            }
+        else:
+            part_dicts = _split_snapshot_parts(state, SNAPSHOT_SPLIT_BYTES)
+            part_paths: list[str] = []
+            keep_names = set()
+            for idx, part in enumerate(part_dicts):
+                rel = f"snapshot/state-{state['epoch']:06d}-part-{idx:03d}.json"
+                _write_json(self.root / rel, part)
+                part_paths.append(rel)
+                keep_names.add(Path(rel).name)
+            snap_meta = {
+                "epoch": state["epoch"],
+                "base": state["base"],
+                "parts": part_paths,
+            }
+        self._manifest = {**self._manifest, "snapshot": snap_meta}
         _write_json(self.manifest_path(), self._manifest)
-        for old in target.parent.glob("state-*.json"):
-            if old.name != target.name:
+        for old in snap_dir.glob("state-*.json"):
+            if old.name not in keep_names:
                 old.unlink()
         self._drop_covered(state["base"])
         return True
@@ -237,10 +272,45 @@ class DirBackend:
 
 
 def _write_json(path: Path, data: Any) -> None:
+    _write_text(path, json.dumps(data, ensure_ascii=False))
+
+
+def _write_text(path: Path, text: str) -> None:
     # A synced folder must never upload a half-written file.
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _split_snapshot_parts(state: dict[str, Any], limit_bytes: int) -> list[dict[str, Any]]:
+    """Split a large snapshot's lists across bounded JSON parts."""
+    parts: list[dict[str, Any]] = []
+
+    def new_part() -> dict[str, Any]:
+        return {
+            "epoch": state["epoch"],
+            "base": state["base"],
+            "nodes": [],
+            "tombstones": [],
+            "edges": [],
+        }
+
+    current = new_part()
+    overhead = len(json.dumps(current, ensure_ascii=False).encode("utf-8"))
+    used = overhead
+    for key in ("nodes", "tombstones", "edges"):
+        for item in state.get(key) or ():
+            item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 2
+            has_items = any(current[k] for k in ("nodes", "tombstones", "edges"))
+            if has_items and used + item_bytes > limit_bytes:
+                parts.append(current)
+                current = new_part()
+                used = overhead
+            current[key].append(item)
+            used += item_bytes
+    if any(current[k] for k in ("nodes", "tombstones", "edges")) or not parts:
+        parts.append(current)
+    return parts
 
 
 class GitBackend(DirBackend):
@@ -362,10 +432,19 @@ class GitBackend(DirBackend):
             "origin", f"{root}:{self.BRANCH}", check=False,
         )
         if pushed.returncode:
-            # Someone pushed after our lease: undo locally, retry next cycle.
+            # Undo locally and prune unreferenced snapshot objects immediately so
+            # repeated push failures cannot bloat .git/objects over time.
             self._git("reset", "--quiet", "--hard", leased)
+            self._git("clean", "--quiet", "-fd", "--", "snapshot")
+            self._forget_history()
             self._manifest = self.manifest()
-            return False
+            remote = self._git(
+                "ls-remote", "--heads", "origin", self.BRANCH, check=False
+            ).stdout.strip()
+            remote_sha = remote.split()[0] if remote else ""
+            if remote_sha and remote_sha != leased:
+                return False
+            raise SyncError(f"git push snapshot rejected: {pushed.stderr.strip()}")
         self._git("reset", "--quiet", "--hard", root)
         self._forget_history()
         return True

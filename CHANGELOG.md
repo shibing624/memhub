@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **修复 Git 同步超大快照撞破 100 MiB 上限与失败泄漏孤儿对象导致 `.git` 膨胀的问题**：`DirBackend.publish_snapshot` 当快照序列化体积超过 `SNAPSHOT_SPLIT_BYTES`（32 MiB）时自动拆分为多片 `snapshot/state-XXXXXX-part-NNN.json`（小于阈值仍写单文件），`DirBackend.snapshot` 同时兼容单文件 `path` 与分片 `parts`；`GitBackend.publish_snapshot` 在推送失败时立即回滚工作区并执行 `_forget_history()` 回收孤儿大对象，同时区分并发抢 lease（返回 `False` 下轮重试）与远端硬拒绝（直接抛 `SyncError`）。
+
 ## [0.2.6] — 2026-12-09
 
 - **宿主原生记忆兼容方案（`memhub install-host --exclusive` 与 `memhub doctor` 冲突检测）**：`memhub doctor` 现在会检查已接入宿主（Claude Code、Codex、Hermes、Agentica）是否仍开启与 MemHub 重叠的内置记忆开关并给出提示；`memhub install-host` 默认不强改宿主开关（仅提示），显式传入 `--exclusive` 时可在保留 `AGENTS.md`/`CLAUDE.md` 与单宿主原文检索的前提下，一键关闭各宿主冗余的内置记忆（尚无备份时自动生成 `.memhub-hub.bak`，`uninstall-host` 不自动重开）；同时更新 `memhub-recall/SKILL.md` 明确静态规则、单端会话检索与跨工具长期记忆的三方分工，保持 MCP 工具 `memory_*` 命名不变以兼容各大宿主的 `mcp__memhub__` 前缀机制。

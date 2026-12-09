@@ -871,3 +871,73 @@ def test_a_plan_written_before_vectors_left_the_journal_still_exports(tmp_path):
     b.import_log(a.export_log())
     # The stored copy is ignored: what travels is the vector the node holds.
     assert b.get("x").embedding == pytest.approx([1.0, 0.0])
+
+
+def test_snapshot_splits_into_parts_above_threshold_and_rebuilds_identically(tmp_path, monkeypatch):
+    import memhub.hub.sync as sync_mod
+
+    remote = tmp_path / "remote.git"
+    _git("init", "--bare", "--quiet", "-b", "main", str(remote))
+    a, b = store(tmp_path / "a"), store(tmp_path / "b")
+    ga = GitBackend(str(remote), tmp_path / "ga")
+    gb = GitBackend(str(remote), tmp_path / "gb")
+    for i in range(12):
+        a.upsert([node(f"n{i:02d}-" + ("x" * 120))])
+    a.delete(["n00-" + ("x" * 120)])
+    sync(a, ga)
+
+    monkeypatch.setattr(sync_mod, "SNAPSHOT_SPLIT_BYTES", 1024)
+    compacted = sync_once(a, ga, embed=EMBED, compact=True)["compacted"]
+    assert compacted["epoch"] == 1
+    snap_meta = ga.manifest()["snapshot"]
+    assert "parts" in snap_meta and len(snap_meta["parts"]) >= 2
+    assert "path" not in snap_meta
+    # Old single-file snapshot (if any) is absent, only part-*.json files live on remote.
+    tree = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "main"],
+        cwd=remote,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    snap_files = sorted(p for p in tree if p.startswith("snapshot/"))
+    assert snap_files == sorted(snap_meta["parts"])
+
+    # A fresh device adopts all parts identically.
+    adopted = sync(b, gb)
+    assert adopted["snapshot_adopted"] == 1
+    assert b.get("n00-" + ("x" * 120)) is None
+    assert set(state(b)) == set(state(a))
+
+
+def test_git_compaction_rejection_prunes_orphan_objects_and_raises_sync_error(tmp_path):
+    remote = tmp_path / "remote.git"
+    _git("init", "--bare", "--quiet", "-b", "main", str(remote))
+    a = store(tmp_path / "a")
+    ga = GitBackend(str(remote), tmp_path / "ga")
+    a.upsert([node("x-" + ("y" * 200))])
+    sync(a, ga)
+
+    # Install a pre-receive hook on the bare remote that rejects snapshot force-pushes
+    # (mirrors GitHub's >100MiB file rejection where remote HEAD did not advance).
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'GH001: Large files detected' >&2\nexit 1\n")
+    hook.chmod(0o755)
+
+    with pytest.raises(SyncError, match="GH001: Large files detected"):
+        sync_once(a, ga, embed=EMBED, compact=True)
+
+    # Unreferenced loose snapshot objects must be pruned rather than left to bloat .git.
+    stats = subprocess.run(
+        ["git", "count-objects", "-v"],
+        cwd=tmp_path / "ga",
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    counts = dict(line.split(": ", 1) for line in stats.strip().splitlines())
+    assert int(counts["count"]) == 0
+    assert int(counts["size"]) == 0
+    # Local manifest and snapshot directory stay clean at the pre-compaction commit.
+    assert ga.manifest()["snapshot"] is None
+    assert not (tmp_path / "ga" / "snapshot").exists()
