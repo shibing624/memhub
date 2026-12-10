@@ -16,14 +16,13 @@ pip install -e ".[dev]"
 
 ```bash
 python -m pytest tests/ -q
-python ~/.agents/rules/check_ast.py .
 ```
 
 ## 提交 PR
 
 1. Fork 仓库并创建特性分支
 2. 保持改动聚焦；匹配现有代码风格（4 空格、类型注解、绝对 import）
-3. 确保 `pytest` 与 `check_ast.py` 通过
+3. 确保 `pytest` 通过
 4. 向 `main` 发起 Pull Request，说明动机与测试方式
 
 ## 文档
