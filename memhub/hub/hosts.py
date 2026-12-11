@@ -981,7 +981,7 @@ class HostSpec:
 HOSTS: dict[str, HostSpec] = {
     "agentica": HostSpec(
         ".agentica",
-        (JsonMcp(), ".agentica/mcp_config.json"),
+        (JsonMcp(), ".agentica/mcp.json"),
         (AgenticaHooks(), ".agentica/config.yaml"),
         ("agentica",),
     ),
@@ -1148,6 +1148,10 @@ def install_host(
         part.install(home / rel, launch)
         if str(home / rel) not in written:
             written.append(str(home / rel))
+    if host == "agentica":
+        legacy_mcp = home / ".agentica" / "mcp_config.json"
+        if legacy_mcp.is_file():
+            JsonMcp().uninstall(legacy_mcp)
     out: dict[str, Any] = {"host": host, "files": written}
     if exclusive and host in _NATIVE_MEMORY:
         try:
@@ -1173,10 +1177,15 @@ def uninstall_host(host: str, *, home: Path | None = None) -> dict[str, Any]:
     skill_removed = skill.is_file() and SKILL_MARKER in skill.read_text(encoding="utf-8")
     if skill_removed:
         shutil.rmtree(skill.parent)
+    mcp_removed = spec.mcp[0].uninstall(home / spec.mcp[1]) if spec.mcp else False
+    if host == "agentica":
+        legacy_mcp = home / ".agentica" / "mcp_config.json"
+        if legacy_mcp.is_file() and JsonMcp().uninstall(legacy_mcp):
+            mcp_removed = True
     return {
         "host": host,
         "skill": skill_removed,
-        "mcp": spec.mcp[0].uninstall(home / spec.mcp[1]) if spec.mcp else False,
+        "mcp": mcp_removed,
         "hooks": spec.hooks[0].uninstall(home / spec.hooks[1]) if spec.hooks else False,
     }
 

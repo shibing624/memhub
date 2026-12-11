@@ -1068,8 +1068,11 @@ def test_install_uninstall_hosts_use_local_proxy(tmp_path: Path, monkeypatch) ->
     hub = tmp_path / "hub"
     home = tmp_path / "home"
     (home / ".agentica").mkdir(parents=True)
-    (home / ".agentica" / "mcp_config.json").write_text(
+    (home / ".agentica" / "mcp.json").write_text(
         json.dumps({"mcpServers": {"other": {"command": "x"}}})
+    )
+    (home / ".agentica" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"other": {"command": "x"}, "memhub": {"command": "old"}}})
     )
     (home / ".agentica" / "config.yaml").write_text(
         yaml.safe_dump(
@@ -1139,10 +1142,13 @@ def test_install_uninstall_hosts_use_local_proxy(tmp_path: Path, monkeypatch) ->
     assert kiro_hooks["version"] == "v1"
     assert [h["trigger"] for h in kiro_hooks["hooks"]] == ["UserPromptSubmit", "Stop"]
     mcp = json.loads(
-        (home / ".agentica" / "mcp_config.json").read_text()
+        (home / ".agentica" / "mcp.json").read_text()
     )["mcpServers"]["memhub"]
     assert mcp["args"][:2] == ["-m", "memhub.hub.mcp"]
     assert "env" not in mcp and "secret" not in json.dumps(mcp)
+    legacy_agentica_mcp = json.loads((home / ".agentica" / "mcp_config.json").read_text())
+    assert "memhub" not in legacy_agentica_mcp["mcpServers"]
+    assert "other" in legacy_agentica_mcp["mcpServers"]
     oc_mcp = json.loads(
         (home / ".config" / "opencode" / "opencode.json").read_text()
     )["mcp"]["memhub"]

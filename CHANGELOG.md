@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **适配 Agentica 最新 MCP 配置路径 `~/.agentica/mcp.json`**：`memhub install-host agentica` / `uninstall-host` 与 `memhub doctor` 改为读写 `~/.agentica/mcp.json`（若旧版 `~/.agentica/mcp_config.json` 中仍有 `memhub` 残留条目会一并清理并保留其它配置），同步更新文档与测试。
 - **优化 Hook 注入去重与过期意图过滤**：`memhub hook`（`UserPromptSubmit`）现在基于 `(source, session_id)` 与 transcript 的 `compact_boundary` / 截断位置维护窗口内已注入指纹（位于 `~/.memhub/hook-recall/`），同一对话窗口内已注入过的 Project View 规则、Profile、常规事实与索引项不再每轮重复打入上下文（条目标题被更新、procedure 由索引升级为全文展开、或会话发生 compact 后会自动恢复注入）；Hub `/v1/hub/recall` 默认过滤超过 24 小时且无未来有效期的旧 `intention` 节点（支持 `include_stale_intentions=True` 显式放行），同时将 `intention` 排除出 `Project View` 约定槽位，防止一次性打算冒充项目规则挤占名额。
 - **修复 Git 同步超大快照撞破 100 MiB 上限与失败泄漏孤儿对象导致 `.git` 膨胀的问题**：`DirBackend.publish_snapshot` 当快照序列化体积超过 `SNAPSHOT_SPLIT_BYTES`（32 MiB）时自动拆分为多片 `snapshot/state-XXXXXX-part-NNN.json`（小于阈值仍写单文件），`DirBackend.snapshot` 同时兼容单文件 `path` 与分片 `parts`；`GitBackend.publish_snapshot` 在推送失败时立即回滚工作区并执行 `_forget_history()` 回收孤儿大对象，同时区分并发抢 lease（返回 `False` 下轮重试）与远端硬拒绝（直接抛 `SyncError`）。
 
