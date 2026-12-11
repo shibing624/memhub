@@ -710,20 +710,87 @@ async def test_hub_recall_filters_stale_intentions_unless_opted_in(
     )
     core.factory.vector.upsert([stale_node, fresh_node, fact_node])
 
+    # Also verify a workspace-scoped intention is excluded from Project View [rule] slots.
+    ws = str(tmp_path / "proj")
+    raw_ws = MemoryNode(
+        node_id="raw-ws",
+        content="用户打算写朋友圈文案",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        session_id="claude-code:ws-1",
+        layer=Layer.L0_RAW,
+        memory_at=now - 3600,
+        custom={"workspace_id": ws},
+        embedding=await fake_embed.embed("朋友圈"),
+    )
+    ws_intent = MemoryNode(
+        node_id="intent-ws",
+        content="用户计划写一篇朋友圈文案",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        session_id="claude-code:ws-1",
+        layer=Layer.L1_FACT,
+        kind="intention",
+        memory_at=now - 3600,
+        custom={"source_node_id": "raw-ws", "source_ids": ["raw-ws"]},
+        embedding=await fake_embed.embed("朋友圈"),
+    )
+    ws_rule = MemoryNode(
+        node_id="rule-ws",
+        content="项目测试统一用 pytest",
+        app_id=core.settings.default_app_id,
+        user_id=HUB_USER_ID,
+        agent_id="",
+        session_id="claude-code:ws-1",
+        layer=Layer.L1_FACT,
+        kind="fact",
+        memory_at=now - 7200,
+        custom={"source_node_id": "raw-ws", "source_ids": ["raw-ws"]},
+        embedding=await fake_embed.embed("pytest"),
+    )
+    core.factory.vector.upsert([raw_ws, ws_intent, ws_rule])
+
     app = create_hub_app(api_key="tok", hub_dir=tmp_path / "hub", client=core)
     transport = httpx.ASGITransport(app=app)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://hub") as http:
             r_default = await http.post(
                 "/v1/hub/recall",
-                json={"query": "tmux gpu4", "limit": 5, "raw_limit": 0, "procedure_limit": 0},
+                json={
+                    "query": "tmux gpu4",
+                    "limit": 5,
+                    "raw_limit": 0,
+                    "procedure_limit": 0,
+                },
                 headers={"Authorization": "Bearer tok"},
             )
             assert r_default.status_code == 200
-            ids_default = [m["memory_id"] for m in r_default.json()["memories"]["normal"]]
+            body_default = r_default.json()
+            ids_default = [m["memory_id"] for m in body_default["memories"]["normal"]]
             assert "intent-stale" not in ids_default
             assert "intent-fresh" in ids_default
             assert "fact-tmux" in ids_default
+
+            r_ws = await http.post(
+                "/v1/hub/recall",
+                json={
+                    "query": "pytest",
+                    "limit": 5,
+                    "raw_limit": 0,
+                    "procedure_limit": 0,
+                    "workspace": ws,
+                },
+                headers={"Authorization": "Bearer tok"},
+            )
+            assert r_ws.status_code == 200
+            pv_ids = [
+                m["memory_id"]
+                for m in (r_ws.json().get("project_view") or {}).get("conventions", [])
+            ]
+            assert "intent-ws" not in pv_ids
+            assert "rule-ws" in pv_ids
 
             r_with_stale = await http.post(
                 "/v1/hub/recall",

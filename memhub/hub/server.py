@@ -270,6 +270,7 @@ def project_sessions_and_view(
             n
             for n in project_facts
             if _is_active_head(n, now)
+            and n.kind != "intention"
             and n.owner not in ("agent", "assistant")
             and node_matches_workspace(
                 n, workspace, session_ids=session_set, boundaries=boundaries
