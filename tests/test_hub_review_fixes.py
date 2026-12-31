@@ -18,7 +18,9 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -460,6 +462,27 @@ async def test_stalled_write_fails_retryably_instead_of_hanging(tmp_path: Path) 
     await queue.close()
 
 
+async def test_queue_usage_counts_started_attempts_separately_from_retries(
+    tmp_path: Path,
+) -> None:
+    process = AsyncMock(side_effect=[RuntimeError("test failure"), {"ok": True}])
+    queue = HubWriteQueue(tmp_path / "hub.db", process, retry_base_seconds=0.001)
+    queue.start()
+    queue.submit(
+        {
+            "content": "test",
+            "messages": [],
+            "session_id": "s",
+            "request_id": "retry",
+            "raw_only": False,
+        }
+    )
+    assert (await asyncio.wait_for(queue.wait("retry"), timeout=2))["status"] == "done"
+    assert queue.jobs_started == process.await_count == 2
+    assert queue.automatic_retries_started == 1
+    await queue.close()
+
+
 async def test_write_timeout_after_persist_replays_idempotently(
     tmp_path: Path, fake_embed, fake_llm, fake_jev, monkeypatch
 ) -> None:
@@ -812,3 +835,35 @@ async def test_hub_recall_filters_stale_intentions_unless_opted_in(
             ids_all = [m["memory_id"] for m in r_with_stale.json()["memories"]["normal"]]
             assert "intent-stale" in ids_all
     await core.aclose()
+
+
+async def test_hub_reports_physical_embedding_and_reuse_by_stage(
+    tmp_path: Path, fake_llm, fake_jev, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = MemoryClient(
+        settings=Settings(storage_dir=str(tmp_path / "store"), embed_api_key="test"),
+        llm=fake_llm,
+        jev=fake_jev,
+    )
+    embed_call = AsyncMock(
+        return_value=SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[1.0] * 1536)],
+            usage=SimpleNamespace(prompt_tokens=7),
+        )
+    )
+    monkeypatch.setattr(core.factory.embed.client.embeddings, "create", embed_call)
+    app = create_hub_app(api_key="test", hub_dir=tmp_path / "hub", client=core)
+    async with app.router.lifespan_context(app), HubClient(
+        base_url="http://hub", api_key="test", transport=httpx.ASGITransport(app=app)
+    ) as client:
+        await client.write(
+            content="One test record", request_id="usage", raw_only=True, wait=True
+        )
+        await client.recall(query="One test record", limit=0, procedure_limit=0)
+        data = (await client.status())["model_usage"]
+    await core.aclose()
+    rows = {row["stage"]: row for row in data["stages"]}
+    assert rows["raw_embed"]["input_tokens"] == 7
+    assert rows["raw_embed"]["attempts"] == embed_call.await_count == 1
+    assert rows["recall"]["reused_inputs"] == 1
+    assert "One test record" not in str(data)

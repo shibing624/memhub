@@ -188,6 +188,9 @@ class JevClient:
                 )
                 response.raise_for_status()
                 payload = response.json()
+                usage = payload.get("usage") or {}
+                self.input_tokens += int(usage.get("input_tokens", 0))
+                self.output_tokens += int(usage.get("output_tokens", 0))
                 raw = payload.get("answers")
                 if not isinstance(raw, dict) or set(raw) != set(questions):
                     raise ValueError("Jev response must cover exactly the requested questions")
@@ -198,9 +201,6 @@ class JevClient:
                         raise ValueError("Jev answer type does not match question")
                     if answer.type == "choice" and answer.choice not in question["criteria"]:
                         raise ValueError("Jev selected an unknown option")
-                usage = payload.get("usage") or {}
-                self.input_tokens += int(usage.get("input_tokens", 0))
-                self.output_tokens += int(usage.get("output_tokens", 0))
                 success = True
                 return answers
             finally:
@@ -212,6 +212,7 @@ class JevClient:
                         completion_tokens=int(usage.get("output_tokens", 0)),
                         batch_size=len(questions), success=success, attempt=1,
                         status_code=response.status_code if response is not None else None,
+                        usage_reported="input_tokens" in usage and "output_tokens" in usage,
                     ))
 
     async def aclose(self) -> None:

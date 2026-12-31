@@ -99,6 +99,8 @@ class HubWriteQueue:
             self._conn.execute("PRAGMA user_version=1")
         self._conn.commit()
         self._process = process
+        self.jobs_started = 0
+        self.automatic_retries_started = 0
         self._max_attempts = max_attempts
         self._retry_base = retry_base_seconds
         self._retry_max = retry_max_seconds
@@ -274,7 +276,7 @@ class HubWriteQueue:
         """The next ready job, else the time the earliest delayed one is due."""
         now = time.time()
         row = self._conn.execute(
-            "SELECT request_id,payload,raw_only,event_at FROM hub_writes "
+            "SELECT request_id,payload,raw_only,event_at,attempts FROM hub_writes "
             "WHERE status='pending' AND next_at<=? ORDER BY event_at, rowid LIMIT 1",
             (now,),
         ).fetchone()
@@ -288,6 +290,8 @@ class HubWriteQueue:
                 "UPDATE hub_writes SET status='running',updated_at=? WHERE request_id=?",
                 (int(now), row["request_id"]),
             )
+        self.jobs_started += 1
+        self.automatic_retries_started += int(row["attempts"] > 0)
         payload = json.loads(row["payload"])
         payload["raw_only"] = bool(row["raw_only"])
         # A write that names no time happened when it arrived (MCP / `remember`).

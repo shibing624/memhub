@@ -26,6 +26,7 @@ cli_runner = CliRunner()
 class StubCore:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.last_procedure_limit: int | None = None
         self.rows = [
             {
                 "id": "m-current",
@@ -70,6 +71,7 @@ class StubCore:
         workspace: str | None = None,
     ) -> dict:
         self.calls.append(("recall", query, limit, raw_limit))
+        self.last_procedure_limit = procedure_limit
         return {
             "memories": {
                 "profile": [],
@@ -329,6 +331,7 @@ async def test_conversation_search_and_status() -> None:
         await server.call_tool("conversation_search", {"query": "之前问过什么"})
     )
     assert found["conversations"][0]["session_id"] == "codex:abc"
+    assert core.last_procedure_limit == 0
     by_source = _payload(
         await server.call_tool(
             "conversation_search",

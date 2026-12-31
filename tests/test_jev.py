@@ -1,7 +1,13 @@
 import asyncio
+
 import httpx
 import pytest
+from conftest import FakeJev
+
+from memhub.coding.reconciler import CodingMemoryReconciler
+from memhub.coding.types import CodingMemory, CodingMemoryDraft
 from memhub.providers.jev import JevClient
+from memhub.providers.usage import ModelUsage, UsageEvent, usage_stage
 
 
 def reply(request):
@@ -182,3 +188,76 @@ def test_default_state_budget_stays_under_the_measured_server_cap():
     # System One rejects a state above ~52k characters with 422; the reconcilers
     # trim their state to this budget, so it has to stay clearly below.
     assert Settings().jev_max_question_chars <= 45_000
+
+
+@pytest.mark.parametrize("reply", ["ADD_SUPPLEMENT", "NEED_CONTEXT"])
+async def test_cited_evidence_keeps_exchanges_and_falls_back(reply):
+    source = [
+        {"role": "user", "content": "A different task"},
+        {"role": "assistant", "content": "Other evidence"},
+        {"role": "user", "content": "Document the timeout"},
+        {"role": "assistant", "content": "Use a 10 second timeout"},
+    ]
+    draft = CodingMemoryDraft(
+        task="Which timeout?", solution="10 seconds", source_message_ids=(3,)
+    )
+    signals = [{"seq": 0, "tool": "test", "ok": True}]
+    jev = FakeJev(
+        lambda *, state, questions: {
+            next(iter(questions)): reply if len(state["source"]) == 2 else "RAW_ONLY"
+        }
+    )
+    [op] = await CodingMemoryReconciler(jev=jev, compact_evidence=True).reconcile(
+        [draft], [[]], source_messages=source, tool_signals=signals
+    )
+    assert jev.calls[0]["state"]["source"] == source[2:]
+    assert jev.calls[0]["state"]["tool_signals"] == signals
+    if reply == "NEED_CONTEXT":
+        assert jev.calls[1]["state"]["source"] == source
+        assert op.action == "RAW_ONLY"
+    else:
+        assert len(jev.calls) == 1
+        assert op.action == "ADD"
+
+
+async def test_selected_procedure_head_always_gets_full_evidence():
+    source = [{"role": "user", "content": str(i)} for i in range(4)]
+    draft = CodingMemoryDraft(task="t", solution="s", source_message_ids=(2,))
+    head = CodingMemory(memory_id="head", user_id="u", task="t")
+    jev = FakeJev({"0:target": "head", "0:action": "DELETE"})
+    [op] = await CodingMemoryReconciler(jev=jev, compact_evidence=True).reconcile(
+        [draft], [[head]], source_messages=source
+    )
+    assert op.action == "DELETE"
+    assert jev.calls[-1]["state"]["source"] == source
+
+
+def test_model_usage_distinguishes_reuse_failure_and_missing_usage():
+    usage = ModelUsage()
+    with usage_stage("recall"):
+        usage.record(
+            UsageEvent(kind="embed_reuse", model="emb", latency_ms=0, batch_size=2)
+        )
+        usage.record(
+            UsageEvent(
+                kind="embed_batch",
+                model="emb",
+                latency_ms=0,
+                prompt_tokens=4,
+                usage_reported=True,
+            )
+        )
+    usage.record(
+        UsageEvent(
+            kind="jev", model="decision", latency_ms=0, success=False, status_code=429
+        )
+    )
+    rows = {row["kind"]: row for row in usage.snapshot()["stages"]}
+    assert rows["embed_reuse"]["stage"] == "recall"
+    assert rows["embed_reuse"]["reused_inputs"] == 2
+    assert "attempts" not in rows["embed_reuse"]
+    assert rows["embed_batch"]["attempts"] == 1
+    assert rows["embed_batch"]["missing_usage"] == 0
+    assert rows["embed_batch"]["input_tokens"] == 4
+    assert rows["jev"]["stage"] == "unclassified"
+    assert rows["jev"]["missing_usage"] == rows["jev"]["http_429"] == 1

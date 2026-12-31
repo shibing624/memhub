@@ -1,8 +1,9 @@
+import asyncio
 import json
 
 import httpx
-import respx
 import pytest
+import respx
 from openai import APIStatusError
 
 from memhub.config import EMBED_CHARS_PER_TOKEN, EMBED_MAX_TOKENS
@@ -101,6 +102,30 @@ async def test_embed_batch_usage_callback():
     assert events[0].kind == "embed_batch"
     assert events[0].text_chars == 5
     assert events[0].batch_size == 1
+    assert events[0].prompt_tokens == 1
+    assert events[0].usage_reported is True
+    assert events[0].success is True
+
+
+@respx.mock
+@pytest.mark.parametrize("usage", [None, {"total_tokens": 23}, {"prompt_tokens": 0}])
+async def test_embed_usage_distinguishes_missing_usage_from_reported_zero(usage):
+    response = _embed_response([[1.0] * 4])
+    if usage is None:
+        response.pop("usage")
+    else:
+        response["usage"] = usage
+    respx.post("https://api.test/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=response)
+    )
+    events: list[UsageEvent] = []
+    svc = _make_service()
+    svc.usage_callback = events.append
+    await svc.embed("hello")
+    assert len(events) == 1
+    assert events[0].prompt_tokens == 0
+    assert events[0].usage_reported is (usage is not None and "prompt_tokens" in usage)
+    await svc.aclose()
 
 
 @respx.mock
@@ -207,7 +232,7 @@ async def test_embed_cache_keeps_the_most_recently_used_texts():
     )
     await svc.embed("a")
     await svc.embed("b")
-    await svc.embed("a")  # hit: "a" is now the most recent
+    await svc.embed_batch(["a", "b", "a"])  # hits: "a" is now most recent
     await svc.embed("c")  # evicts "b"
     assert route.call_count == 3
     await svc.embed("a")
@@ -229,3 +254,193 @@ async def test_embed_cache_size_zero_caches_nothing():
     await svc.embed("a")
     await svc.embed("a")
     assert route.call_count == 2
+
+
+@respx.mock
+async def test_embed_batch_deduplicates_exact_prepared_text_and_preserves_order():
+    def reply(request: httpx.Request) -> httpx.Response:
+        vectors = {"x": [1.0] * 4, " x": [2.0] * 4, "徐徐": [3.0] * 4}
+        response = _embed_response([vectors[t] for t in json.loads(request.content)["input"]])
+        response["data"].reverse()  # API indices, not wire order, identify the inputs.
+        response["usage"] = {"prompt_tokens": 17, "total_tokens": 17}
+        return httpx.Response(200, json=response)
+
+    route = respx.post("https://api.test/v1/embeddings").mock(side_effect=reply)
+    events: list[UsageEvent] = []
+    svc = EmbedService(
+        base_url="https://api.test/v1", api_key="sk-x", model="embed-test", dim=4,
+        input_max_tokens=6, chars_per_token=2, usage_callback=events.append,
+    )
+    assert await svc.embed("x") == [1.0] * 4
+    assert await svc.embed_batch(["徐徐甲", "x", " x", "徐徐乙", " x"]) == [
+        [3.0] * 4, [1.0] * 4, [2.0] * 4, [3.0] * 4, [2.0] * 4,
+    ]
+    assert await svc.embed("徐徐丙") == [3.0] * 4
+    assert route.call_count == 2
+    assert json.loads(route.calls.last.request.content)["input"] == ["徐徐", " x"]
+    assert not {"徐徐", "x", " x"}.intersection(svc._cache)
+    attempts = [event for event in events if event.kind == "embed_batch"]
+    assert [(event.batch_size, event.prompt_tokens) for event in attempts] == [(1, 17), (2, 17)]
+    assert [event.batch_size for event in events if event.kind == "embed_reuse"] == [3, 1]
+    await svc.aclose()
+
+
+@respx.mock
+async def test_concurrent_direct_batch_and_queue_share_vector_when_leader_cancelled():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    events: list[UsageEvent] = []
+    requests: list[list[str]] = []
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content)["input"]
+        requests.append(inputs)
+        if inputs == ["same"]:
+            started.set()
+            await release.wait()
+        vectors = {"same": [1.0] * 4, "new": [2.0] * 4}
+        return httpx.Response(200, json=_embed_response([vectors[t] for t in inputs]))
+
+    respx.post("https://api.test/v1/embeddings").mock(side_effect=reply)
+    svc = EmbedService(
+        base_url="https://api.test/v1", api_key="sk-x", model="embed-test", dim=4,
+        cache_size=0, queue_batch_window_ms=60_000, usage_callback=events.append,
+    )
+    leader = asyncio.create_task(svc.embed("same"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    queued = asyncio.create_task(svc.embed_queued("same"))
+    batch = asyncio.create_task(svc.embed_batch(["same", "new", "same"]))
+    await asyncio.sleep(0)  # Both waiters joined before cancelling the initiating caller.
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    release.set()
+    assert await asyncio.wait_for(queued, timeout=1) == [1.0] * 4
+    assert await asyncio.wait_for(batch, timeout=1) == [[1.0] * 4, [2.0] * 4, [1.0] * 4]
+    assert requests == [["same"], ["new"]]
+    assert sum(event.batch_size for event in events if event.kind == "embed_reuse") == 3
+    await svc.aclose()
+
+
+@respx.mock
+async def test_direct_lookup_serves_a_pending_queued_text_without_the_window():
+    route = respx.post("https://api.test/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=_embed_response([[1.0] * 4]))
+    )
+    svc = EmbedService(
+        base_url="https://api.test/v1", api_key="sk-x", model="embed-test", dim=4,
+        cache_size=0, queue_batch_window_ms=60_000,
+    )
+    queued = asyncio.create_task(svc.embed_queued("x"))
+    await asyncio.sleep(0)
+    assert route.call_count == 0
+    assert await asyncio.wait_for(svc.embed("x"), timeout=1) == [1.0] * 4
+    assert await asyncio.wait_for(queued, timeout=1) == [1.0] * 4
+    assert route.call_count == 1
+    await svc.aclose()
+
+
+@respx.mock
+@pytest.mark.parametrize(("batch_size", "window_ms"), [(3, 60_000), (32, 0)])
+async def test_embed_queued_flushes_by_threshold_or_window(batch_size, window_ms):
+    route = respx.post("https://api.test/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=_embed_response([[1.0] * 4, [2.0] * 4]))
+    )
+    svc = EmbedService(
+        base_url="https://api.test/v1", api_key="sk-x", model="embed-test", dim=4,
+        queue_batch_size=batch_size, queue_batch_window_ms=window_ms,
+    )
+    vectors = await asyncio.wait_for(
+        asyncio.gather(svc.embed_queued("x"), svc.embed_queued("y"), svc.embed_queued("x")),
+        timeout=1,
+    )
+    assert vectors == [[1.0] * 4, [2.0] * 4, [1.0] * 4]
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["input"] == ["x", "y"]
+    assert await svc.embed("y") == [2.0] * 4
+    assert route.call_count == 1
+    await svc.aclose()
+
+
+@respx.mock
+async def test_failed_physical_request_is_counted_once_for_all_waiters_and_can_retry():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    events: list[UsageEvent] = []
+
+    async def fail(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(503)
+
+    route = respx.post("https://api.test/v1/embeddings").mock(side_effect=fail)
+    svc = _make_service()
+    svc.usage_callback = events.append
+    first = asyncio.create_task(svc.embed("same"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    second = asyncio.create_task(svc.embed_batch(["same", "same"]))
+    await asyncio.sleep(0)
+    release.set()
+    failures = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 1)
+    assert all(isinstance(error, APIStatusError) for error in failures)
+    assert route.call_count == 1
+    attempts = [event for event in events if event.kind == "embed_batch"]
+    assert len(attempts) == 1
+    assert attempts[0].success is False
+    assert attempts[0].status_code == 503
+    assert attempts[0].usage_reported is False
+    assert [event.batch_size for event in events if event.kind == "embed_reuse"] == [2]
+    route.mock(return_value=httpx.Response(200, json=_embed_response([[1.0] * 4])))
+    assert await svc.embed("same") == [1.0] * 4
+    assert route.call_count == 2
+    await svc.aclose()
+
+
+@respx.mock
+async def test_invalid_response_indices_fail_the_whole_batch_without_caching():
+    invalid = _embed_response([[1.0] * 4, [2.0] * 4])
+    invalid["data"][1]["index"] = 0
+    route = respx.post("https://api.test/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=invalid)
+    )
+    events: list[UsageEvent] = []
+    svc = _make_service()
+    svc.usage_callback = events.append
+    with pytest.raises(ValueError, match="indices"):
+        await svc.embed_batch(["x", "y"])
+    assert len(events) == 1
+    assert events[0].success is False
+    assert events[0].usage_reported is True
+    route.mock(return_value=httpx.Response(200, json=_embed_response([[3.0] * 4])))
+    assert await svc.embed("x") == [3.0] * 4
+    assert route.call_count == 2
+    await svc.aclose()
+
+
+@respx.mock
+async def test_close_cancels_active_and_queued_waiters_without_flushing_the_queue():
+    started = asyncio.Event()
+    events: list[UsageEvent] = []
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["input"] == ["active"]
+        started.set()
+        await asyncio.Event().wait()
+        pytest.fail("The active request should have been cancelled")
+
+    respx.post("https://api.test/v1/embeddings").mock(side_effect=reply)
+    svc = EmbedService(
+        base_url="https://api.test/v1", api_key="sk-x", model="embed-test", dim=4,
+        queue_batch_window_ms=60_000, usage_callback=events.append,
+    )
+    active = asyncio.create_task(svc.embed("active"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    pending = asyncio.create_task(svc.embed_queued("pending"))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(svc.aclose(), timeout=1)
+    failures = await asyncio.wait_for(
+        asyncio.gather(active, pending, return_exceptions=True), timeout=1,
+    )
+    assert all(isinstance(error, asyncio.CancelledError) for error in failures)
+    assert len(events) == 1
+    assert events[0].kind == "embed_batch" and events[0].success is False

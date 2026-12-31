@@ -410,7 +410,9 @@ def build_hub_mcp(
                     hub.get_conversation(target_id, context_turns=context_turns)
                 )
             else:
-                result = await _call(hub.recall(query=query, limit=0, raw_limit=limit))
+                result = await _call(
+                    hub.recall(query=query, limit=0, raw_limit=limit, procedure_limit=0)
+                )
         if not isinstance(result, dict) or result.get("ok") is False:
             return result
         return {

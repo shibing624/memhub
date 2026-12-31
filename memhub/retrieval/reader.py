@@ -8,6 +8,7 @@ import time
 
 from memhub.coding.types import procedure_detail
 from memhub.isolation import build_filter
+from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
 from memhub.retrieval.hybrid_engine import search_hybrid
 from memhub.retrieval.telemetry import measure_recall_embedding
@@ -50,7 +51,7 @@ class Reader:
         rid = request_id or "search"
         # Search has one query vector, so the write-side batching window only
         # adds latency here.
-        with measure_recall_embedding():
+        with usage_stage("recall"), measure_recall_embedding():
             query_embedding = await self.factory.embed.embed(query)
         memories = await search_hybrid(
             factory=self.factory,
@@ -120,7 +121,7 @@ class Reader:
         created_after: int | None = None,
     ) -> SearchMemories:
         """Recall L0_RAW (retained source history) as evidence. Never mixed into default search."""
-        with measure_recall_embedding():
+        with usage_stage("recall"), measure_recall_embedding():
             query_embedding = await self.factory.embed.embed(query)
         when = build_filter(
             app_ids=app_ids,

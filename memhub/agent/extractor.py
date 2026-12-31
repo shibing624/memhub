@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 @author:XuMing(xuming624@qq.com)
 @description: Generate faithful explicit candidates; Jev decides persistence and relations.
@@ -6,10 +5,16 @@
 import logging
 
 from memhub.agent import prompts
-from memhub.providers.llm import LLMClient, merge_extract_results, truncate_middle
+from memhub.providers.llm import (
+    LLMClient,
+    StaticSystemPrompt,
+    merge_extract_results,
+    truncate_middle,
+)
 from memhub.sdk_models import ChatMessage
 
 logger = logging.getLogger("memhub.agent.extract")
+
 
 class Extractor:
     """Extracts identity/fact/intention memories from one LLM JSON call."""
@@ -198,13 +203,12 @@ class Extractor:
         )
         if feedback:
             system += f"\nA previous extraction of this source was rejected: {feedback}"
-        user = f"Current time: {current_time or '(unknown)'}\n\nConversation:\n{llm_content}"
+        system += f"\nCurrent time: {current_time or '(unknown)'}"
         parsed = await self.llm.chat_json_for_content(
             content=llm_content,
-            build_system=lambda chunk: system
-            + f"\nCurrent time: {current_time or '(unknown)'}",
+            build_system=StaticSystemPrompt(system),
             merge_results=merge_extract_results,
-            user=user,
+            user=f"Conversation:\n{llm_content}",
             temperature=0.0,
             max_tokens=3072,
         )
@@ -241,6 +245,7 @@ class Extractor:
             self.max_content_chars,
         )
         return truncate_middle(content, self.max_content_chars)
+
 
 def _message_native_content(
     current_messages: list[ChatMessage],

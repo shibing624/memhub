@@ -1,22 +1,24 @@
-# -*- coding: utf-8 -*-
 """
 @author:XuMing(xuming624@qq.com)
 @description: Async OpenAI-compatible LLM client wrapper offering JSON (optionally JSON mode)
 and text chat helpers, plus language detection, tolerant JSON parsing and per-call INFO logging.
 """
+
 import itertools
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from json.decoder import JSONDecoder
 from typing import Any
 
-from openai import AsyncOpenAI
 import httpx
+from openai import AsyncOpenAI
 
-from memhub.providers.usage import UsageCallback, UsageEvent, tokens_from_usage
+from memhub.providers.usage import UsageCallback, UsageEvent
 
 _CJK = re.compile(r"[一-鿿]")
 
@@ -31,6 +33,17 @@ _call_seq = itertools.count(1)
 DEFAULT_CHAT_JSON_MAX_TOKENS = 4096
 
 TRUNC_MARKER = "\n...[truncated]...\n"
+_JSON_MODE_SUFFIX = "\nReply with json."
+
+
+@dataclass(frozen=True)
+class StaticSystemPrompt:
+    """A fixed system message; the source appears only in the user message."""
+
+    text: str
+
+    def __call__(self, _content: str) -> str:
+        return self.text
 
 
 class LLMOutputTruncatedError(ValueError):
@@ -70,7 +83,7 @@ def fit_chat_prompt(system: str, user: str, *, max_chars: int) -> tuple[str, str
 
 
 def chunk_text_for_llm(text: str, max_chars: int) -> list[str]:
-    """Split *text* into non-overlapping chunks, preferring paragraph/line boundaries."""
+    """Split *text* losslessly, preferring boundaries in the latter half of a chunk."""
     if max_chars <= 0 or len(text) <= max_chars:
         return [text]
     chunks: list[str] = []
@@ -78,22 +91,24 @@ def chunk_text_for_llm(text: str, max_chars: int) -> list[str]:
     n = len(text)
     while start < n:
         end = min(start + max_chars, n)
+        split_at = end
         if end < n:
-            split_at = text.rfind("\n\n", start, end)
-            if split_at <= start:
-                split_at = text.rfind("\n", start, end)
-            if split_at <= start:
-                split_at = end
-        else:
-            split_at = end
-        chunk = text[start:split_at]
-        if not chunk and split_at < n:
-            split_at = min(start + max_chars, n)
-            chunk = text[start:split_at]
-        if chunk:
-            chunks.append(chunk)
-        start = max(split_at, start + 1) if split_at == start else split_at
-    return chunks or [text[:max_chars]]
+            # A heading near the start is not a useful chunk on its own.
+            earliest = start + max_chars // 2
+            paragraph = text.rfind("\n\n", earliest, end)
+            if paragraph >= 0:
+                split_at = paragraph + 2
+            else:
+                line = text.rfind("\n", earliest, end)
+                if line >= 0:
+                    split_at = line + 1
+        chunks.append(text[start:split_at])
+        start = split_at
+    return chunks
+
+
+def _token_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 def _dedupe_memory_items(items: list) -> list:
@@ -114,9 +129,12 @@ def _dedupe_memory_items(items: list) -> list:
             continue
         previous = by_content[key]
         # A repeated candidate is droppable only if every copy explicitly says so.
-        if isinstance(previous, dict) and previous.get("durable") is False:
-            if not isinstance(payload, dict) or payload.get("durable") is not False:
-                by_content[key] = payload
+        if (
+            isinstance(previous, dict)
+            and previous.get("durable") is False
+            and (not isinstance(payload, dict) or payload.get("durable") is not False)
+        ):
+            by_content[key] = payload
     return list(by_content.values())
 
 
@@ -329,25 +347,76 @@ class LLMClient:
         self._log_call(kind, elapsed_ms)
         if self.usage_callback is None:
             return
-        prompt_tokens, completion_tokens = tokens_from_usage(resp)
-        details = getattr(
-            getattr(resp, "usage", None), "completion_tokens_details", None
-        )
-        reasoning_tokens = getattr(details, "reasoning_tokens", None)
-        if not isinstance(reasoning_tokens, int):
-            reasoning_tokens = None
+        usage = getattr(resp, "usage", None)
+        prompt_tokens = _token_count(getattr(usage, "prompt_tokens", None))
+        completion_tokens = _token_count(getattr(usage, "completion_tokens", None))
+        prompt_details = getattr(usage, "prompt_tokens_details", None)
+        completion_details = getattr(usage, "completion_tokens_details", None)
         reasoning = getattr(resp.choices[0].message, "reasoning_content", None)
         self.usage_callback(
             UsageEvent(
                 kind=kind,
                 model=self.model,
                 latency_ms=elapsed_ms,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
+                prompt_tokens=prompt_tokens or 0,
+                completion_tokens=completion_tokens or 0,
+                reasoning_tokens=_token_count(
+                    getattr(completion_details, "reasoning_tokens", None)
+                ),
                 reasoning_chars=len(reasoning) if isinstance(reasoning, str) else None,
+                cached_tokens=_token_count(
+                    getattr(prompt_details, "cached_tokens", None)
+                ),
+                usage_reported=prompt_tokens is not None
+                and completion_tokens is not None,
             )
         )
+
+    def _after_failed_call(self, kind: str, start: float, error: Exception) -> None:
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        self._log_call(kind, elapsed_ms)
+        if self.usage_callback is None:
+            return
+        status_code = getattr(error, "status_code", None)
+        try:
+            self.usage_callback(
+                UsageEvent(
+                    kind=kind,
+                    model=self.model,
+                    latency_ms=elapsed_ms,
+                    success=False,
+                    status_code=status_code if isinstance(status_code, int) else None,
+                )
+            )
+        except Exception:
+            # A telemetry error must not replace the provider's original exception.
+            logger.exception("LLM failure usage callback failed")
+
+    async def _create_chat_completion(
+        self,
+        kind: str,
+        *,
+        system: str,
+        user: str,
+        temperature: float,
+        **kwargs: Any,
+    ) -> Any:
+        start = time.perf_counter()
+        try:
+            resp = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                temperature=temperature,
+                **self._completion_kwargs(**kwargs),
+            )
+        except Exception as error:
+            self._after_failed_call(kind, start, error)
+            raise
+        self._after_call(kind, resp, start)
+        return resp
 
     async def aclose(self) -> None:
         await self.client.close()
@@ -375,28 +444,18 @@ class LLMClient:
             # Some gateways only scan the user/input message, and reject
             # response_format=json_object unless that text contains "json".
             if "json" not in user.lower():
-                user = f"{user}\nReply with json."
+                user += _JSON_MODE_SUFFIX
         # Deterministic decoding: pin seed so batching/composition is the ONLY remaining
         # source of cross-batch variance (env MEMHUB_LLM_SEED, empty = off).
-        import os as _os
-
-        _seed = _os.environ.get("MEMHUB_LLM_SEED", "").strip()
-        if _seed:
+        seed = os.environ.get("MEMHUB_LLM_SEED", "").strip()
+        if seed:
             try:
-                kwargs["seed"] = int(_seed)
+                kwargs["seed"] = int(seed)
             except ValueError:
                 pass
-        start = time.perf_counter()
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=temperature,
-            **self._completion_kwargs(**kwargs),
+        resp = await self._create_chat_completion(
+            "chat_json", system=system, user=user, temperature=temperature, **kwargs
         )
-        self._after_call("chat_json", resp, start)
         choice = resp.choices[0]
         content = choice.message.content or ""
         truncated = choice.finish_reason == "length"
@@ -464,52 +523,68 @@ class LLMClient:
         json_object: bool | None = None,
         max_tokens: int = DEFAULT_CHAT_JSON_MAX_TOKENS,
     ) -> dict:
-        """Chunk long *content*, run JSON extract per chunk, merge with *merge_results*."""
+        """Extract from source chunks and merge their JSON results.
+
+        The source (``user`` when provided, otherwise ``content``) always appears
+        in the user message. Pass ``StaticSystemPrompt`` for one source copy;
+        other builders wrap each chunk once in the system message as well.
+        """
         user_text = content if user is None else user
-        budget = self._content_char_budget(build_system)
-        if (
-            self.input_max_chars <= 0
-            or len(build_system(user_text)) + len(user_text) <= self.input_max_chars
-        ):
-            system = build_system(user_text)
-            parsed, _ = await self._chat_json_once(
-                system=system,
-                user=user_text,
-                temperature=temperature,
-                json_object=json_object,
-                max_tokens=max_tokens,
-            )
-            return parsed
+        system = build_system(user_text)
+        static_prompt = isinstance(build_system, StaticSystemPrompt)
+        chunks = [user_text]
+        if self.input_max_chars > 0:
+            use_json_mode = self.json_mode if json_object is None else json_object
+            suffix_chars = len(_JSON_MODE_SUFFIX) if use_json_mode else 0
+            prompt_chars = len(system) + len(user_text)
+            if use_json_mode and "json" not in user_text.lower():
+                prompt_chars += suffix_chars
+            if prompt_chars > self.input_max_chars:
+                copies = 1 if static_prompt else 2
+                overhead = len(build_system("")) + suffix_chars
+                budget = max(1, (self.input_max_chars - overhead) // copies)
+                chunks = chunk_text_for_llm(user_text, budget)
+                if len(chunks) > 1:
+                    logger.info(
+                        "chat_json_for_content chunked %d parts (budget=%d chars)",
+                        len(chunks),
+                        budget,
+                    )
 
-        chunks = chunk_text_for_llm(user_text, budget)
-        if len(chunks) == 1:
-            system = build_system(chunks[0])
-            parsed, _ = await self._chat_json_once(
-                system=system,
-                user=chunks[0],
-                temperature=temperature,
-                json_object=json_object,
-                max_tokens=max_tokens,
-            )
-            return parsed
-
-        logger.info(
-            "chat_json_for_content chunked %d parts (budget=%d chars)",
-            len(chunks),
-            budget,
-        )
-        parts: list[dict] = []
-        for chunk in chunks:
-            system = build_system(chunk)
-            parsed, _ = await self._chat_json_once(
-                system=system,
+        async def extract_chunk(chunk: str) -> tuple[dict, bool]:
+            parsed, truncated = await self._chat_json_once(
+                system=system if static_prompt else build_system(chunk),
                 user=chunk,
                 temperature=temperature,
                 json_object=json_object,
                 max_tokens=max_tokens,
             )
-            parts.append(parsed)
-        return merge_results(parts)
+            return parsed if isinstance(parsed, dict) else {}, truncated
+
+        parts: list[dict] = []
+        for chunk in chunks:
+            parsed, truncated = await extract_chunk(chunk)
+            if not (static_prompt and truncated):
+                parts.append(parsed)
+                continue
+            # Larger input chunks can still exceed the completion budget. Retry
+            # with smaller inputs once; never commit a partial extraction.
+            mid = (len(chunk) + 1) // 2
+            split_at = chunk.rfind("\n", mid // 2, mid)
+            if split_at > 0:
+                mid = split_at + 1
+            if 0 < mid < len(chunk):
+                for half in (chunk[:mid], chunk[mid:]):
+                    result, truncated = await extract_chunk(half)
+                    if truncated:
+                        break
+                    parts.append(result)
+                else:
+                    continue
+            raise LLMOutputTruncatedError(
+                f"chat extraction reply cut at max_tokens={max_tokens} after splitting"
+            )
+        return parts[0] if len(parts) == 1 else merge_results(parts)
 
     async def _chat_text_once(
         self,
@@ -518,17 +593,9 @@ class LLMClient:
         user: str,
         temperature: float,
     ) -> str:
-        start = time.perf_counter()
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=temperature,
-            **self._completion_kwargs(),
+        resp = await self._create_chat_completion(
+            "chat_text", system=system, user=user, temperature=temperature
         )
-        self._after_call("chat_text", resp, start)
         return resp.choices[0].message.content or ""
 
     async def chat_text(

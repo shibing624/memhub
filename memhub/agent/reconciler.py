@@ -16,11 +16,12 @@ from typing import Any
 
 import numpy as np
 
-from memhub.errors import CoverageError, DecisionContextError, DecisionPlanError
 from memhub.coding.types import PROCEDURE_KIND
+from memhub.errors import CoverageError, DecisionContextError, DecisionPlanError
 from memhub.isolation import build_filter
 from memhub.providers.jev import DecisionProvider, JevAnswer
 from memhub.providers.llm import LLMClient
+from memhub.providers.usage import usage_stage
 from memhub.storage.vector_store import VectorStore
 from memhub.types import Layer, MemoryNode, MemoryStatus
 
@@ -363,7 +364,8 @@ class Reconciler:
         """Per proposal: the few current heads similar enough to be a relation target."""
         missing = [m for m in meta if m["id"] not in embeddings]
         if missing:
-            vectors = await self.embed.embed_batch([m["content"] for m in missing])
+            with usage_stage("candidate_embed"):
+                vectors = await self.embed.embed_batch([m["content"] for m in missing])
             embeddings.update({m["id"]: v for m, v in zip(missing, vectors)})
         out: dict[str, list[MemoryNode]] = {}
         for item in meta:

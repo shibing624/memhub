@@ -7,10 +7,11 @@ both LLM and embedding API keys; the factory always materializes an LLM client a
 operates in an embedding-only / no-LLM state.
 """
 from memhub.config import Settings, ensure_storage_dir
-from memhub.providers.embedding import EmbedService
-from memhub.providers.llm import LLMClient
-from memhub.providers.jev import DecisionProvider, JevClient
 from memhub.locks import LockRegistry
+from memhub.providers.embedding import EmbedService
+from memhub.providers.jev import DecisionProvider, JevClient
+from memhub.providers.llm import LLMClient
+from memhub.providers.usage import ModelUsage
 from memhub.storage.cache_store import CacheStore
 from memhub.storage.graph_store import KuzuGraphStore
 from memhub.storage.history_store import HistoryStore
@@ -40,6 +41,7 @@ class ComponentFactory:
         self._llm = llm
         self._jev = jev
         self.commit_locks = LockRegistry()
+        self.model_usage = ModelUsage()
         # True when the caller injected an LLM client (tests / custom backends). Such a
         # client is trusted as-is and bypasses the api_key/probe checks done by MemoryClient.
         self.has_user_llm = llm is not _UNSET and llm is not None
@@ -57,6 +59,7 @@ class ComponentFactory:
                 max_request_chars=self.settings.jev_max_request_chars,
                 max_question_chars=self.settings.jev_max_question_chars,
                 timeout=self.settings.jev_timeout,
+                usage_callback=self.model_usage.record,
             )
         return self._jev
 
@@ -75,6 +78,7 @@ class ComponentFactory:
                 input_max_tokens=self.settings.embed_max_tokens,
                 chars_per_token=self.settings.embed_chars_per_token,
                 cache_size=self.settings.embed_cache_size,
+                usage_callback=self.model_usage.record,
             )
         return self._embed
 
@@ -145,5 +149,6 @@ class ComponentFactory:
                 extra_body=self.settings.extra_body or None,
                 extra_headers=self.settings.extra_headers or None,
                 input_max_chars=self.settings.llm_input_max_chars,
+                usage_callback=self.model_usage.record,
             )
         return self._llm

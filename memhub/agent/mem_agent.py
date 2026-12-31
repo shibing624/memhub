@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timezone
 from typing import Any
 
@@ -16,11 +17,15 @@ from memhub.errors import (
     DecisionPlanError,
     StaleDecisionError,
 )
+from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
 from memhub.sdk_models import ChatMessage, CommitResult, MemoryDecision
 from memhub.types import Layer, MemoryNode
 
 logger = logging.getLogger("memhub.agent.mem")
+
+# An optional write-local generator; None delegates to the ordinary chat extractor.
+ChatExtraction = Callable[[MemoryNode, str], Awaitable[dict | None]]
 
 
 def _confidence(op: ReconcileOp) -> float:
@@ -302,6 +307,7 @@ class MemAgent:
         messages: list[ChatMessage] | None = None,
         request_id: str = "",
         source_node_ids: list[str] | None = None,
+        extract_chat: ChatExtraction | None = None,
     ) -> tuple[list[str], CommitResult, bool]:
         """Extract, decide and commit.
 
@@ -319,11 +325,14 @@ class MemAgent:
             tz=timezone.utc,
         ).isoformat()
         source_ids = source_node_ids or [raw_node.node_id]
-        extracted = await self.extractor.extract_system1(
-            content=content,
-            current_time=current_time,
-            current_messages=messages,
-        )
+        extracted = await extract_chat(raw_node, current_time) if extract_chat else None
+        if extracted is None:
+            with usage_stage("chat_extract"):
+                extracted = await self.extractor.extract_system1(
+                    content=content,
+                    current_time=current_time,
+                    current_messages=messages,
+                )
         self.factory.cache.log_pipeline(
             request_id=request_id,
             stage="EXTRACT",
@@ -397,16 +406,17 @@ class MemAgent:
         scope: tuple[str, str, str],
         request_key: str,
     ) -> tuple[list[str], CommitResult, bool]:
-        ops = await self.reconciler.reconcile(
-            new_memories=memories,
-            new_memories_meta=meta,
-            app_id=raw_node.app_id,
-            user_id=raw_node.user_id,
-            agent_id=raw_node.agent_id,
-            current_time=current_time,
-            exclude_ids=[raw_node.node_id],
-            memory_at=raw_node.memory_at,
-        )
+        with usage_stage("chat_jev"):
+            ops = await self.reconciler.reconcile(
+                new_memories=memories,
+                new_memories_meta=meta,
+                app_id=raw_node.app_id,
+                user_id=raw_node.user_id,
+                agent_id=raw_node.agent_id,
+                current_time=current_time,
+                exclude_ids=[raw_node.node_id],
+                memory_at=raw_node.memory_at,
+            )
 
         async def commit(plan: list[ReconcileOp]):
             nodes, expected, archives = await self._prepare_nodes(plan, raw_node, request_id)
@@ -515,11 +525,12 @@ class MemAgent:
         expected: dict[str, int] = {}
         archives: list[str] = []
         missing = [op for op in adds if op.embedding is None]
-        fresh = (
-            await self.factory.embed.embed_batch([op.content for op in missing])
-            if missing
-            else []
-        )
+        with usage_stage("candidate_embed"):
+            fresh = (
+                await self.factory.embed.embed_batch([op.content for op in missing])
+                if missing
+                else []
+            )
         for op, vector in zip(missing, fresh):
             op.embedding = vector
         nodes: list[MemoryNode] = []

@@ -8,8 +8,9 @@ import json
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 
-from memhub.agent.mem_agent import MemAgent
+from memhub.agent.mem_agent import ChatExtraction, MemAgent
 from memhub.errors import IdempotencyConflictError
+from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
 from memhub.sdk_models import ChatMessage, CommitResult, MemoryDecision, write_status
 from memhub.types import Layer, MemoryNode
@@ -65,6 +66,7 @@ class MemoryWriter:
         workspace_remote: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
+        extract_chat: ChatExtraction | None = None,
     ) -> WriterOutcome:
         scope = (app_id, user_id, agent_id)
         key = "request:" + json.dumps([scope, request_id])
@@ -115,6 +117,7 @@ class MemoryWriter:
                 raw_node=raw,
                 messages=messages,
                 request_id=request_id,
+                extract_chat=extract_chat,
             )
             result = _outcome(raw.node_id, commit, ephemeral, ids)
             self.factory.cache.set_request_outcome(
@@ -164,7 +167,8 @@ class MemoryWriter:
         )
         if node_id:
             raw.node_id = node_id
-        raw.embedding = await self.factory.embed.embed(content)
+        with usage_stage("raw_embed"):
+            raw.embedding = await self.factory.embed.embed(content)
         await asyncio.to_thread(self.factory.vector.upsert, [raw])
         self.factory.history.append(
             event="ADD",

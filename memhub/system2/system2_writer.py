@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import time
 
-from memhub.sdk_models import ChatMessage
+from memhub.agent.mem_agent import ChatExtraction
+from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
+from memhub.sdk_models import ChatMessage
 from memhub.system2.system2_agent import System2Agent
 from memhub.writer.memory_writer import MemoryWriter, WriterOutcome
 
@@ -33,6 +35,7 @@ class System2Writer:
         workspace_remote: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
+        extract_chat: ChatExtraction | None = None,
     ) -> WriterOutcome:
         result = await self.inner.write(
             content=content,
@@ -47,6 +50,7 @@ class System2Writer:
             workspace_remote=workspace_remote,
             tool_signals=tool_signals,
             assistant_models=assistant_models,
+            extract_chat=extract_chat,
         )
         if result.commit_passed:
             self.factory.cache.enqueue_s2_task(
@@ -130,9 +134,10 @@ class System2Writer:
                 nonlocal acknowledged
                 async with sem:
                     agent = System2Agent(factory=self.factory)
-                    stats = await agent.run(
-                        app_id=scope[0], user_id=scope[1], agent_id=scope[2]
-                    )
+                    with usage_stage("digest"):
+                        stats = await agent.run(
+                            app_id=scope[0], user_id=scope[1], agent_id=scope[2]
+                        )
                     for key, value in stats.items():
                         totals[key] = totals.get(key, 0.0) + float(value)
                     self.factory.cache.mark_s2_tasks_done(ids)

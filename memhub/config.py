@@ -276,6 +276,9 @@ class Settings(BaseSettings):
     # assistant tool_calls) and that JEV judges to be engineering work also yields
     # procedure memories (L1, kind="procedure") next to its chat memories.
     procedure_enabled: bool = True
+    # Opt-in quality experiments. Compact evidence uses citations from combined extraction.
+    procedure_combined_extraction: bool = False
+    procedure_compact_evidence: bool = False
     # A coding session's dialogue (user requests + the answers they read) is
     # bounded to this many chars before procedure extraction and decisions;
     # user text is kept first. Leaves room for drafts and heads inside

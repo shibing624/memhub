@@ -1170,6 +1170,8 @@ def create_hub_app(
             },
             "writes": {
                 **app.state.queue.counts(),
+                "jobs_started": app.state.queue.jobs_started,
+                "automatic_retries_started": app.state.queue.automatic_retries_started,
                 **(
                     {"last_error": err}
                     if (err := app.state.queue.last_failed_error())
@@ -1190,6 +1192,7 @@ def create_hub_app(
             },
             "sync": app.state.syncer.status() if app.state.syncer is not None else None,
             "recall": app.state.recall_history.status(),
+            "model_usage": core_client.factory.model_usage.snapshot(),
         }
 
     return app
