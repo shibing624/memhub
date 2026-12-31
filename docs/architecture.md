@@ -107,7 +107,8 @@ Python 侧的全量语料读取与缓存重建。
 
 **怎么观测。** `/v1/hub/status` 的 `recall` 按 `warm` / `after_write` / `cold` /
 `embedding` 分桶记录最近 15 分钟样本，`memhub doctor` 只在最近 5 个样本里至少
-3 个超过 3s 时告警。`after_write` 偏慢是正常的重建代价，不是写入失败；若持续
+3 个超过 3s 时告警。同一接口还返回 `model_usage`，以及写入队列的
+`jobs_started` / `automatic_retries_started`。`after_write` 偏慢是正常的重建代价，不是写入失败；若持续
 超过 3s，说明库内文本量已让重建变重，可以逐条归档无用条目，或检查后台采集
 是否高频写入。稳态 `warm` 只花一次 query embedding。
 

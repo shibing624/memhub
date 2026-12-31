@@ -136,7 +136,7 @@ for m in res.memories.procedures:
   提取。工具输出（`role="tool"`）不进模型、也不进 L0；L0_RAW、procedure 抽取和 JEV 裁决都只看
   用户的请求和 assistant 的最终回答。对话超过 `procedure_source_max_chars`（默认 24000）时，
   优先完整保留用户消息，assistant 回答按剩余预算截短（保留头尾）；裁决材料若仍超出
-  `jev_max_question_chars`，则从最早的旧 head 开始丢弃，确保长会话不超出 JEV 预算。
+  `jev_max_question_chars`（默认 45000），则从最早的旧 head 开始丢弃，确保长会话不超出 JEV 预算。
 - **一条经验**（`MemoryItem.procedure`）：`task`（检索问题）、`solution`、`search_keys`、
   `boundary_envs`、`boundary_scope`（`strict` / `project` / `user` / `global`）、`files`、
   `workspace_id`、`branch`。`content` 是 task + solution 的可读文本；向量由 task 和

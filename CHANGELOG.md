@@ -2,9 +2,16 @@
 
 ## Unreleased
 
-- **适配 Agentica 最新 MCP 配置路径 `~/.agentica/mcp.json`**：`memhub install-host agentica` / `uninstall-host` 与 `memhub doctor` 改为读写 `~/.agentica/mcp.json`（若旧版 `~/.agentica/mcp_config.json` 中仍有 `memhub` 残留条目会一并清理并保留其它配置），同步更新文档与测试。
+## [0.2.7] — 2027-01-01
+
+- **提问注入预算下调，项目视图改为按需文件**：`hub_inject_max_chars` 默认从 `3000` 降到 `1000`，`hub_inject_max_lines` 默认从 `120` 降到 `40`。`hub_inline_project_view` 默认 `false`：完整项目视图原子写入 `~/.memhub/project-views/`，注入块只留一行指针（按需 `read_file` 或 `memory_search` / `memory_list`）。需要把视图正文直接打进上下文时，设 `hub_inline_project_view: true`。
 - **优化 Hook 注入去重与过期意图过滤**：`memhub hook`（`UserPromptSubmit`）现在基于 `(source, session_id)` 与 transcript 的 `compact_boundary` / 截断位置维护窗口内已注入指纹（位于 `~/.memhub/hook-recall/`），同一对话窗口内已注入过的 Project View 规则、Profile、常规事实与索引项不再每轮重复打入上下文（条目标题被更新、procedure 由索引升级为全文展开、或会话发生 compact 后会自动恢复注入）；Hub `/v1/hub/recall` 默认过滤超过 24 小时且无未来有效期的旧 `intention` 节点（支持 `include_stale_intentions=True` 显式放行），同时将 `intention` 排除出 `Project View` 约定槽位，防止一次性打算冒充项目规则挤占名额。
+- **修复 System One 422 导致编码写入反复失败**：JEV 请求体会去掉值为 `null` 的字段（例如没有 `branch` 的草稿），避免 System One 因空值直接拒收。`jev_max_question_chars` 默认从 `60000` 降到 `45000`：实测 state 单独超过约 52k 字符就会 422「请求校验失败」，旧默认会让超长编码写入每次重试都失败。包内 `config.default.yaml` 同步改为 `45000`。
+- **工程经验裁决改为有界短名单**：同一版本边界内先按向量相似度取最多 8 条当前 procedure；旧版本若更贴近草稿措辞，只提升其当前后代，不把祖先重新当成现行条目。随后再交给 JEV 选 target / action，避免把整页候选一次塞进裁决请求。
+- **适配 Agentica 最新 MCP 配置路径 `~/.agentica/mcp.json`**：`memhub install-host agentica` / `uninstall-host` 与 `memhub doctor` 改为读写 `~/.agentica/mcp.json`（若旧版 `~/.agentica/mcp_config.json` 中仍有 `memhub` 残留条目会一并清理并保留其它配置），同步更新文档与测试。
+- **对齐 Agentica `MemHubWorkspace` 签名**：`get_relevant_experiences(query, limit=3, session_id=None)`，`freeze_snapshots()` 不再接收 `query`，避免新版 Agentica 调用工作区接口时报参数错误。
 - **修复 Git 同步超大快照撞破 100 MiB 上限与失败泄漏孤儿对象导致 `.git` 膨胀的问题**：`DirBackend.publish_snapshot` 当快照序列化体积超过 `SNAPSHOT_SPLIT_BYTES`（32 MiB）时自动拆分为多片 `snapshot/state-XXXXXX-part-NNN.json`（小于阈值仍写单文件），`DirBackend.snapshot` 同时兼容单文件 `path` 与分片 `parts`；`GitBackend.publish_snapshot` 在推送失败时立即回滚工作区并执行 `_forget_history()` 回收孤儿大对象，同时区分并发抢 lease（返回 `False` 下轮重试）与远端硬拒绝（直接抛 `SyncError`）。
+- **`/v1/hub/status` 增加模型用量与队列计数**：返回 `model_usage`，以及 `writes.jobs_started`、`writes.automatic_retries_started`，便于核对写入是否在重试、模型调用花在哪一段。Hub MCP 的 `conversation_search` 不再附带 procedure 召回。
 
 ## [0.2.6] — 2026-12-09
 

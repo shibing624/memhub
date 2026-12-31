@@ -64,7 +64,7 @@ mem = MemHubMemory(user_id="alice")
 agent = Agent(workspace=mem.as_workspace(workspace_dir=".agentica"), enable_long_term_memory=True)
 ```
 
-`MemHubWorkspace` 只接管语义长期记忆。`AGENTS.md`、`USER.md`、skills 等文件型上下文仍由原生 Workspace 管理。内置的 `save_memory` / `search_memory` 工具会转到 memhub。
+`MemHubWorkspace` 只接管语义长期记忆。`AGENTS.md`、`USER.md`、skills 等文件型上下文仍由原生 Workspace 管理。内置的 `save_memory` / `search_memory` 工具会转到 memhub。经验召回接口是 `get_relevant_experiences(query, limit=3, session_id=None)`，与当前 Agentica Workspace 签名一致。
 
 ### Claude Code Hook
 

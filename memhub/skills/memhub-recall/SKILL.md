@@ -11,7 +11,8 @@ description: 用户的全局个人记忆（memhub MemHub，跨 Agentica / Claude
 不需要也不能传 `user_id` / `app_id` / `agent_id`。
 
 每轮提问时，相关记忆通常已经以 `<relevant-memories>` 注入上下文。它是检索时生成的摘要和
-原始对话片段，不是可编辑的记忆条目。先用注入内容，不够再查。普通对话结束后 Hook 会自动采集。
+原始对话片段，不是可编辑的记忆条目。先用注入内容，不够再查。若注入块里只有项目视图指针，
+按其中的路径 `read_file`，或改用 `memory_search` / `memory_list`。普通对话结束后 Hook 会自动采集。
 
 ## 优先：宿主内置的 MCP 工具
 

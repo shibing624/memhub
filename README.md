@@ -87,7 +87,7 @@ memhub ui                          # 打开 http://127.0.0.1:8765/ui
   <img src="https://raw.githubusercontent.com/shibing624/memhub/main/docs/public/ui-mem.png" width="840" alt="memhub ui 记忆管理页" />
 </p>
 
-接入后全程无感运行：每轮对话结束后台异步整理入库；下次在任意工具提问前自动召回当前项目规范、个人偏好与相关排障经验注入上下文，Agent 也可通过 MCP 主动查询或更新。
+接入后全程无感运行：每轮对话结束后台异步整理入库；下次在任意工具提问前自动召回当前项目规范、个人偏好与相关排障经验注入上下文（默认不超过 1000 字；完整项目视图写到本地文件，注入块只留指针）。同一会话窗口不会重复注入已出现的条目。Agent 也可通过 MCP 主动查询或更新。
 
 <details>
 <summary>查看已支持的 18 种 AI 工具与接入能力表</summary>
@@ -190,6 +190,7 @@ embed_api_key: ""  # 向量模型密钥（支持 embed_base_url 自定义网关�
 
 ## News
 
+- [2027/01/01] **v0.2.7**：提问注入默认压到 1000 字，项目视图改为本地文件按需读取；同一会话窗口不再重复注入已出现的记忆。修复 System One 422 导致的编码写入失败，Git 同步超大快照可分片。详见 [Release-v0.2.7](https://github.com/shibing624/memhub/releases/tag/v0.2.7)。
 - [2026/12/21] **论文正式挂出 arXiv 并入选 Hugging Face Daily Papers**：[*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（[PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884)）。
 - [2026/12/09] **v0.2.6**：`memhub doctor` 检查宿主自带记忆是否与 MemHub 冲突；`memhub install-host --exclusive` 可关掉冗余内置记忆。工程经验抽取带上工具执行回执，写入队列增加超时看门狗。详见 [Release-v0.2.6](https://github.com/shibing624/memhub/releases/tag/v0.2.6)。
 - [2026/12/03] **技术论文公开**：发布 [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884) 预印本，并同步更新全量公开基准与线上生产实验数据（详见 [评测数据](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md)）。

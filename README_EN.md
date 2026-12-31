@@ -87,7 +87,7 @@ memhub ui                          # Opens http://127.0.0.1:8765/ui
   <img src="https://raw.githubusercontent.com/shibing624/memhub/main/docs/public/ui-mem.png" width="840" alt="memhub ui browser dashboard" />
 </p>
 
-Once connected, `memhub` runs invisibly: completed turns are distilled asynchronously in the background, and relevant project conventions, user preferences, and verified fixes are injected before each prompt (agents can also query/update via MCP).
+Once connected, `memhub` runs invisibly: completed turns are distilled asynchronously in the background, and relevant project conventions, user preferences, and verified fixes are injected before each prompt (1,000 characters by default; the full project view is written to a local file and the prompt only gets a pointer). The same conversation window does not re-inject memories already shown. Agents can also query or update via MCP.
 
 <details>
 <summary>Supported 18 AI tools &amp; integration matrix</summary>
@@ -190,6 +190,7 @@ Feedback and feature requests welcome in [Issues](https://github.com/shibing624/
 
 ## News
 
+- [2027/01/01] **v0.2.7**: Prompt injection is capped at 1,000 characters by default, and the project view is written to a local file for on-demand reading. The same conversation window no longer re-injects memories already shown. Coding writes no longer fail on System One 422s, and oversized Git snapshots can be split. See [Release-v0.2.7](https://github.com/shibing624/memhub/releases/tag/v0.2.7).
 - [2026/12/21] **Paper Live on arXiv & Hugging Face Daily Papers**: [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884)).
 - [2026/12/09] **v0.2.6**: `memhub doctor` reports host memory that overlaps MemHub; `memhub install-host --exclusive` turns that built-in memory off. Procedure extraction now sees compact tool receipts, and a stuck write can no longer block the queue. See [Release-v0.2.6](https://github.com/shibing624/memhub/releases/tag/v0.2.6).
 - [2026/12/03] **Technical Paper Released**: Published the preprint [*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884), with full benchmark and production A/B results updated in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md).

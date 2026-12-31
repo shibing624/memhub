@@ -37,7 +37,7 @@ reconcile_review_confidence: 0.0
 request_outcome_ttl_seconds: 604800
 jev_max_questions: 64
 jev_max_request_chars: 100000
-jev_max_question_chars: 60000
+jev_max_question_chars: 45000
 jev_timeout: 30
 
 # 生成模型：候选文本、System 2 推导。不负责关系裁决。llm_base_url 可改。

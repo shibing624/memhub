@@ -162,7 +162,7 @@ memhub connect git git@github.com:<你的用户名>/my-vibecoding-memory.git
 
 1. **写**：一轮对话结束，宿主触发采集 Hook（Claude Code / Codex / CodeBuddy / WorkBuddy / Qoder / ZCode `Stop`、Cursor `stop`（`~/.cursor/hooks.json`）、Agentica `run.completed` / `session.ended`、OpenCode `session.idle`、Kimi `Stop`（`config.toml` 的 `[[hooks]]`）、Trae `Stop`（`~/.trae/hooks.json`）、Copilot / Kiro `Stop`（`hooks/memhub.json`））。它按本机 `cursors.db` 的游标读出会话日志里新增的轮次，交给本机 Core 后立刻返回，不等 LLM。Trae 的 hook 载荷自带提问和回答，不读会话文件；Hermes、Cline、Pi、OpenClaw 的默认 Hub 接入不挂采集 Hook，会话靠 `memhub scan` 导入。DeepSeek Harness 默认同样靠 `memhub scan`；设 `hub_capture_dsh: true` 后由 Core 监听会话文件自动采集。
 2. **整理**：Core 先把 Evidence 写进持久队列 `hub.db`，再由唯一 worker 在后台抽取、JEV 裁决、写入记忆；dual 模式下，距上次成功归纳满一天且仍有新证据时，在写入空档自动 `digest()`（多设备时只有一台负责）。
-3. **读**：你提交提示词时，`memhub hook` 收到 `UserPromptSubmit`（Cursor 是 `beforeSubmitPrompt`，OpenCode 由插件转发 `chat.message`），按当前项目召回相关记忆注入上下文；Agent 也可以通过 MCP 工具（`memory_search` 等）主动查。都只读本机库。kimi-code、Kiro、Trae、ZCode、Qoder、Copilot 同样提问时注入（kimi-code 与 Kiro 直接读 hook 的标准输出，所以返回纯文本；Copilot 返回顶层 `additionalContext`）；kimi-cli 1.49 不读提示词 hook 的输出，只采集、靠 MCP 和 skill 召回。Hermes、DeepSeek Harness、Cline、Pi 接了 MCP 和 skill，OpenClaw 接了 skill（通过 CLI 表调用 Core），不自动注入。
+3. **读**：你提交提示词时，`memhub hook` 收到 `UserPromptSubmit`（Cursor 是 `beforeSubmitPrompt`，OpenCode 由插件转发 `chat.message`），按当前项目召回相关记忆注入上下文；Agent 也可以通过 MCP 工具（`memory_search` 等）主动查。都只读本机库。注入块默认不超过 `hub_inject_max_chars`（1000）和 `hub_inject_max_lines`（40）。同一 `(source, session_id)` 窗口里已经注入过的条目不会每轮重复出现；条目更新、procedure 从索引升级为全文、或会话 compact 后会重新注入。完整项目视图默认写到 `~/.memhub/project-views/`，注入块只留一行指针；要把视图正文直接打进上下文，设 `hub_inline_project_view: true`。超过 24 小时且没有未来有效期的 `intention` 默认不进入召回，也不会占用项目视图的约定名额。kimi-code、Kiro、Trae、ZCode、Qoder、Copilot 同样提问时注入（kimi-code 与 Kiro 直接读 hook 的标准输出，所以返回纯文本；Copilot 返回顶层 `additionalContext`）；kimi-cli 1.49 不读提示词 hook 的输出，只采集、靠 MCP 和 skill 召回。Hermes、DeepSeek Harness、Cline、Pi 接了 MCP 和 skill，OpenClaw 接了 skill（通过 CLI 表调用 Core），不自动注入。
 4. **同步**（`connect` 之后）：本机库的每次变更带着向量记进变更日志，Core 在后台把它推到同步目标，并拉回其它电脑的变更。
 
 ### DeepSeek Harness 自动采集
@@ -177,7 +177,7 @@ memhub connect git git@github.com:<你的用户名>/my-vibecoding-memory.git
 
 | 环节 | 触发时机 | 做了什么 | 耗时 | UI 上能看到什么 |
 |---|---|---|---|---|
-| **① 提问召回** | 按下回车发送提示词时（`UserPromptSubmit` / `beforeSubmitPrompt` / `chat.message`） | **只读不写**。调用 `/v1/hub/recall` 按当前项目召回相关记忆，作为 `<relevant-memories>` 注入上下文。 | 0.5 ～ 1 秒 | 无新增（对话尚未结束，不落库） |
+| **① 提问召回** | 按下回车发送提示词时（`UserPromptSubmit` / `beforeSubmitPrompt` / `chat.message`） | **只读不写**。调用 `/v1/hub/recall` 按当前项目召回相关记忆，作为 `<relevant-memories>` 注入上下文。同一会话窗口已注入过的条目会跳过；项目视图默认只注入文件指针。 | 0.5 ～ 1 秒 | 无新增（对话尚未结束，不落库） |
 | **② 模型生成中** | Agent 思考、调用工具、流式输出时 | 宿主往本地会话日志追加记录；未结束的轮次（`open_turn`）会被游标暂留，防止半截回答入库。 | 取决于回答长短 | 无新增 |
 | **③ 结束采集** | **本轮回答完全结束瞬间**（`Stop` / `stop` / `run.completed` / `session.idle`） | Hook 在后台派生 `memhub scan --file ... --complete`，增量读取刚结束的这一轮，提交到 `/v1/hub/writes`（`hub.db`）并推进 `cursors.db` 游标。 | 0.1 ～ 0.3 秒 | 刚进入 `hub.db` 队列（`pending`） |
 | **④ 后台抽取与裁决** | `hub.db` 队列由单 worker 串行消费 | 1. 算向量存 `L0_RAW` 原文（~1s）；<br>2. LLM 抽取事实/画像 + JEV 裁决版本演化（2～8s）；<br>3. 若含工具轨迹且判为工程会话，再抽取 `procedure` + JEV 裁决（8～15s）。 | 普通对话 **2 ～ 10 秒**<br>编码会话 **10 ～ 25 秒** | **已落库**（`/v1/hub/memories` 可查） |
@@ -300,7 +300,8 @@ memhub serve（唯一写者）
 - 冷启动可以先 `scan --raw-only`，只存 L0 原文、不调抽取模型；之后 `memhub extract` 在后台补跑抽取，复用已存的 L0。
 - 普通扫描按会话分批写入，`session_id` 带来源前缀，例如 `codex:<session-id>`。
 - Claude Code / Codex / Agentica / CodeBuddy / OpenCode / WorkBuddy 会话里的工具调用随对话一起送达（只用于提取涉及的文件；工具输出不采集），会话的工作目录和 git 分支作为 `workspace_id` / `branch`。Core 据此在对话记忆之外沉淀 procedure 工程经验；`recall` 和 `memhub hook` 的召回 默认返回最多 3 条相关经验，在注入块里标为 `[procedure]`。
-- 各宿主的每轮召回走统一的 `UserPromptSubmit` hook 协议（stdin `prompt`，stdout `hookSpecificOutput.additionalContext`；OpenCode 通过自动加载插件桥接 `chat.message` 与 `session.idle`）；`install-host agentica` 在 `settings.hooks.consumers` 里订阅 `UserPromptSubmit`，如未关闭内置记忆则与 `<memory_recall>` 并存（建议关闭后只保留 `<session_recall>`）。
+- 各宿主的每轮召回走统一的 `UserPromptSubmit` hook 协议（stdin `prompt`，stdout `hookSpecificOutput.additionalContext`；OpenCode 通过自动加载插件桥接 `chat.message` 与 `session.idle`）；`install-host agentica` 在 `settings.hooks.consumers` 里订阅 `UserPromptSubmit`，如未关闭内置记忆则与 `<memory_recall>` 并存（建议关闭后只保留 `<session_recall>`）。窗口内去重指纹写在 `~/.memhub/hook-recall/`。
+- 写入裁决走 System One。请求体不能带 `null` 字段；`jev_max_question_chars` 默认 `45000`，给 state 约 52k 字符上限留余量。
 - 若希望由 MemHub 独占长期记忆，避免与 Claude Code（Auto Memory）、Codex（`[features] memories`）、Hermes（`memory`/`user_profile`）或 Agentica（`builtin_memory`）的内置记忆双写分叉，可运行 `memhub install-host --exclusive` 一键关闭这些宿主的内置记忆（保留 `AGENTS.md` / `CLAUDE.md` 与单宿主会话检索）；`memhub doctor` 也会对已接入宿主自动提示冲突。
 - Core 以 dual 模式运行时（`memhub serve --mode dual`）自己 `digest()`，一天最多一次。写入队列排空后，距上次成功已满 `--digest-every` 小时（默认 24），并且还有待归纳证据，才跑。`--digest-every 0` 关闭。各台电脑不用自己触发。
 
