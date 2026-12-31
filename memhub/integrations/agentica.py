@@ -8,7 +8,7 @@ agentica 的 ``Agent`` 通过 ``workspace`` 对象消费长期记忆，核心协
   PERSONA.md / USER.md 等）
 - ``get_relevant_memories(query, limit, already_surfaced)`` : 注入 system prompt 的
   事实召回
-- ``get_relevant_experiences(query, limit)`` : 经验召回
+- ``get_relevant_experiences(query, limit, session_id)`` : 经验召回
 - ``save_memory(content)`` / ``write_memory_entry(...)`` : 记忆写入（被内置
   ``BuiltinMemoryTool`` 调用）
 
@@ -256,7 +256,14 @@ class MemHubWorkspace:
         self._last_recall = self._build_entries(kept)
         return self._format_recall(kept, query, header="## Memory")
 
-    async def get_relevant_experiences(self, query: str = "", limit: int = 5) -> str:
+    async def get_relevant_experiences(
+        self,
+        query: str = "",
+        limit: int = 3,
+        session_id: str | None = None,
+    ) -> str:
+        """Match the native Workspace signature; memhub scopes experience recall itself."""
+        del session_id
         if not self._use_experiences or not query:
             return ""
         items = await self._search(query, limit)
@@ -405,8 +412,8 @@ class MemHubWorkspace:
     def agents_md_digest(self) -> str:
         return self._ws.agents_md_digest()
 
-    async def freeze_snapshots(self, query: str = "") -> None:
-        await self._ws.freeze_snapshots(query=query)
+    async def freeze_snapshots(self) -> None:
+        await self._ws.freeze_snapshots()
 
     def get_frozen_context(self) -> Optional[str]:
         return self._ws.get_frozen_context()
