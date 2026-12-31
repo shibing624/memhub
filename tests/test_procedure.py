@@ -12,7 +12,7 @@ import json
 import httpx
 import pytest
 import respx
-from conftest import FakeJev, FakeLLMClient
+from conftest import FakeEmbedService, FakeJev, FakeLLMClient
 
 from memhub import MemoryClient
 from memhub.coding.extractor import CodingMemoryExtractor
@@ -21,6 +21,7 @@ from memhub.coding.reconciler import CodingMemoryReconciler
 from memhub.coding.types import (
     PROCEDURE_KIND,
     CodingDecisionError,
+    CodingMemory,
     CodingMemoryDraft,
     CodingReconcileOp,
 )
@@ -216,7 +217,8 @@ async def test_override_retires_head_and_search_bridges_to_current(
     jev.calls.clear()
     jev.responses = {"scene": "CODING", "0:target": "NONE"}
     await c.add(messages=trajectory(), user_id="u")
-    current = [s for s in jev.calls if "0:target" in s["questions"]][0]["state"]["current"]
+    target_call = next(s for s in jev.calls if "0:target" in s["questions"])
+    current = target_call["state"]["current"]
     by_id = {m["memory_id"]: m for m in current}
     assert head not in by_id
     assert [h["memory_id"] for h in by_id[new]["history_versions"]] == [head]
@@ -226,6 +228,70 @@ async def test_override_retires_head_and_search_bridges_to_current(
     )
     assert head not in [m.memory_id for m in out.memories.procedures]
     assert new in [m.memory_id for m in out.memories.procedures]
+    await c.aclose()
+
+
+class RankedProcedureEmbed(FakeEmbedService):
+    def embed_sync(self, text: str) -> list[float]:
+        task = text.split("\n", 1)[0]
+        if task.startswith("Old mode"):
+            return [1.0, 0.0] + [0.0] * (self.dim - 2)
+        if task.startswith("New mode"):
+            return [0.0, 1.0] + [0.0] * (self.dim - 2)
+        if task.startswith("Distractor"):
+            return [0.8, 0.6] + [0.0] * (self.dim - 2)
+        return super().embed_sync(text)
+
+
+async def test_procedure_recall_bridges_old_wording_before_top_k(tmp_storage):
+    previous = dict(CANDIDATE, task="Old mode for transactions")
+    current = dict(OVERRIDE, task="New mode for transactions")
+    jev = FakeJev({"scene": "CODING"})
+    llm = FakeLLMClient({"json": {"candidates": [previous]}, "extract": {"facts": []}})
+    c = client(tmp_storage, RankedProcedureEmbed(), jev, llm)
+
+    async def add(request_id: str, branch: str = "main"):
+        return await c.add(
+            messages=trajectory(), request_id=request_id, user_id="u",
+            workspace_id="/repo", branch=branch,
+        )
+
+    old_id = (await add("old")).procedure_ids[0]
+    llm.responses["json"] = {"candidates": [current]}
+    jev.responses = {"scene": "CODING", "0:target": old_id, "0:action": "ADD_OVERRIDE"}
+    head_id = (await add("new")).procedure_ids[0]
+    jev.responses = {"scene": "CODING"}
+    llm.responses["json"] = {
+        "candidates": [dict(CANDIDATE, task=f"Distractor {i}") for i in range(8)]
+    }
+    distractors = (await add("distractors")).procedure_ids
+    assert len(distractors) == 8
+    llm.responses["json"] = {
+        "candidates": [dict(CANDIDATE, task=f"Old mode dev {i}") for i in range(8)]
+    }
+    other_branch = (await add("other-branch", "dev")).procedure_ids
+    assert len(other_branch) == 8
+
+    llm.responses["json"] = {"candidates": [previous]}
+    jev.calls.clear()
+    jev.responses = {"scene": "CODING", "0:target": head_id, "0:action": "ADD_OVERRIDE"}
+    result = await add("restore")
+    target, action = [call for call in jev.calls if "drafts" in call["state"]]
+    heads = target["state"]["current"]
+    assert len(heads) == 8 and heads[0]["memory_id"] == head_id
+    assert {h["memory_id"] for h in heads[1:]} <= set(distractors)
+    assert set(target["questions"]["0:target"]["criteria"]) == {
+        "NONE", "MULTIPLE", *(h["memory_id"] for h in heads),
+    }
+    assert "source" not in target["state"]
+    for h in [*heads, *heads[0]["history_versions"]]:
+        assert "files" not in h and "search_keys" not in h
+    selected, = action["state"]["current"]
+    assert selected["memory_id"] == head_id
+    assert [v["memory_id"] for v in selected["history_versions"]] == [old_id]
+    assert result.decisions[-1].update_type == "OVERRIDE"
+    assert c.factory.vector.get(result.procedure_ids[0]).supersedes == [head_id]
+    assert not c.factory.vector.get(head_id).is_latest
     await c.aclose()
 
 
@@ -507,8 +573,6 @@ def test_settle_gives_each_head_one_retiring_claim():
 
 
 async def test_ambiguous_multiple_target_falls_back_to_independent_supplement():
-    from memhub.coding.types import CodingMemory
-
     heads = [CodingMemory(memory_id=i, user_id="u", task=i) for i in ("a", "b")]
     draft = CodingMemoryDraft(task="t", solution="s")
 
@@ -521,7 +585,7 @@ async def test_ambiguous_multiple_target_falls_back_to_independent_supplement():
 
     reconciler = CodingMemoryReconciler(jev=FakeJev(decide))
     ops = await reconciler.reconcile(
-        [draft], heads, source_messages=[{"role": "user", "content": "x"}]
+        [draft], [heads], source_messages=[{"role": "user", "content": "x"}]
     )
     assert len(ops) == 1
     assert (ops[0].action, ops[0].update_type, ops[0].target_memory_id) == (
@@ -531,9 +595,15 @@ async def test_ambiguous_multiple_target_falls_back_to_independent_supplement():
     )
 
 
-def test_candidate_limit_is_validated():
-    with pytest.raises(ValueError):
-        CodingMemoryReconciler(jev=FakeJev(), candidate_limit=254)
+async def test_reconciler_rejects_a_head_outside_the_draft_boundary():
+    jev = FakeJev()
+    draft = CodingMemoryDraft(task="t", solution="s", branch="main")
+    head = CodingMemory(memory_id="h", user_id="u", branch="dev")
+    with pytest.raises(CodingDecisionError, match="target boundary"):
+        await CodingMemoryReconciler(jev=jev).reconcile(
+            [draft], [[head]], source_messages=[{"role": "user", "content": "x"}]
+        )
+    assert not jev.calls
 
 
 def test_dialogue_keeps_requests_and_final_answers_only():
@@ -584,7 +654,8 @@ async def test_long_coding_session_is_decided_within_the_jev_budget(tmp_storage,
         {"role": "assistant", "content": "改成 BEGIN IMMEDIATE 了。" * 2000},
     ]
     jev = FakeJev({"scene": "CODING", "0:action": "ADD_SUPPLEMENT"})
-    c = client(tmp_storage, fake_embed, jev)
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}, "extract": {"facts": []}})
+    c = client(tmp_storage, fake_embed, jev, llm)
     r = await c.add(messages=long, user_id="u", request_id="long")
     assert r.scene == "coding" and len(r.procedure_ids) == 1
     for call in jev.calls:
@@ -649,79 +720,33 @@ def test_format_memories_labels_procedures_by_kind() -> None:
     assert "- [procedure] 去重：按 event_id 幂等" in text
 
 
-async def test_reconcile_bounds_selected_material_above_candidate_limit_and_fits_pages() -> None:
-    """When a project accumulates more procedures than ``candidate_limit`` and JEV
-    marks more than ``candidate_limit`` as INCLUDE, the reconciler paginates without
-    asking blind questions and bounds the kept heads by confidence + recency instead
-    of failing with ``coding selected material exceeds candidate budget``."""
-    from memhub.coding.types import CodingMemory
-    from memhub.providers.jev import JevAnswer
-
+async def test_target_budget_keeps_highest_ranked_heads_and_matching_options():
     heads = [
-        CodingMemory(
-            memory_id=f"h-{idx:02d}",
-            user_id="u",
-            task=f"Task {idx}: " + ("x" * 180),
-            solution="s" * 400,
-            workspace_id="/repo",
-            branch="main",
-        )
-        for idx in range(25)
+        CodingMemory(memory_id=f"h-{i}", user_id="u", task=f"Task {i}", solution="x" * 900)
+        for i in range(8)
     ]
-    draft = CodingMemoryDraft(
-        task="How to configure connection pooling",
-        solution="Set max_overflow=10",
-        workspace_id="/repo",
-        branch="main",
-    )
-    calls: list[tuple[dict, dict]] = []
-
-    def decide(*, state, questions):
-        calls.append((state, questions))
-        if "0:target" in questions:
-            return {"0:target": "h-22"}
-        if "0:action" in questions:
-            return {"0:action": "ADD_OVERRIDE"}
-        # Screening: mark EVERY head as INCLUDE; give h-22 and h-24 highest confidence.
-        out = {}
-        for qid in questions:
-            conf = 0.99 if qid in ("h-22", "h-24") else 0.75
-            out[qid] = JevAnswer(
-                type="choice",
-                choice="INCLUDE",
-                confidence=conf,
-                probabilities={"INCLUDE": conf, "EXCLUDE": round(1 - conf, 4)},
-            )
-        return out
-
-    max_chars = 10_000
-    reconciler = CodingMemoryReconciler(jev=FakeJev(decide), candidate_limit=6)
-    ops = await reconciler.reconcile(
+    draft = CodingMemoryDraft(task="Pool connections", solution="Set max_overflow=10")
+    jev = FakeJev({"0:target": "h-0", "0:action": "ADD_OVERRIDE"})
+    max_chars = 4_000
+    ops = await CodingMemoryReconciler(jev=jev).reconcile(
         [draft],
-        heads,
-        source_messages=[{"role": "user", "content": "pool config " * 200}],
+        [heads],
+        source_messages=[{"role": "user", "content": "pool config " * 300}],
         max_state_chars=max_chars,
     )
-    assert len(ops) == 1
-    assert (ops[0].action, ops[0].update_type, ops[0].target_memory_id) == (
-        "ADD",
-        "OVERRIDE",
-        "h-22",
-    )
-    for state, questions in calls:
-        present = {m["memory_id"] for m in state["current"]}
-        for qid, q in questions.items():
-            # Every screening question must correspond to a head actually in state["current"].
-            if qid.startswith("h-"):
-                assert qid in present
-            # State + individual question must stay within max_state_chars.
-            state_len = len(json.dumps(state, ensure_ascii=False, default=str))
-            q_len = len(json.dumps({qid: q}, ensure_ascii=False))
-            assert state_len + q_len <= max_chars
-        if "0:target" in questions:
-            offered = set(questions["0:target"]["criteria"]) - {"NONE", "MULTIPLE"}
-            assert len(offered) <= 6
-            assert {"h-22", "h-24"} <= offered
+    assert (ops[0].update_type, ops[0].target_memory_id) == ("OVERRIDE", "h-0")
+    target, action = jev.calls
+    offered = set(target["questions"]["0:target"]["criteria"]) - {"NONE", "MULTIPLE"}
+    present = [m["memory_id"] for m in target["state"]["current"]]
+    assert 1 <= len(present) < len(heads)
+    assert present == [h.memory_id for h in heads[:len(present)]]
+    assert offered == set(present)
+    assert "source" not in target["state"]
+    assert [m["memory_id"] for m in action["state"]["current"]] == ["h-0"]
+    assert "elided" in action["state"]["source"][0]["content"]
+    for call in jev.calls:
+        size = sum(len(json.dumps(call[k], ensure_ascii=False)) for k in ("state", "questions"))
+        assert size <= max_chars
 
 
 
@@ -772,13 +797,15 @@ async def test_reconcile_keeps_a_long_session_file_list_out_of_the_judge_budget(
     jev = FakeJev()
     ops = await CodingMemoryReconciler(jev=jev).reconcile(
         drafts,
-        [],
+        [[] for _ in drafts],
         source_messages=[{"role": "user", "content": "x" * 22_000}],
         max_state_chars=60_000,
     )
     assert len(ops) == 5
-    assert all(len(d["files"]) == 8 for d in jev.calls[0]["state"]["drafts"])
-    # The drafts themselves keep every path for the stored procedure.
+    assert len(jev.calls) == 5
+    for call in jev.calls:
+        judged, = call["state"]["drafts"]
+        assert "files" not in judged and "search_keys" not in judged
     assert all(len(d.files) == 100 for d in drafts)
 
 
@@ -975,10 +1002,7 @@ async def test_extract_tool_signals_deduplicates_across_sources_and_client_and_p
 
 
 async def test_reconciler_action_question_with_target_and_tool_signals_stays_within_budget():
-    """With has_target=True and tool_signals, _action_question carries signals_note and
-    selected_targets + action_questions never exceed max_state_chars."""
-    from memhub.coding.types import CodingMemory
-
+    """Each action sees only its own draft and selected target plus evidence."""
     heads = [
         CodingMemory(
             memory_id=f"head-{i:02d}",
@@ -1017,27 +1041,33 @@ async def test_reconciler_action_question_with_target_and_tool_signals_stays_wit
         return out
 
     max_chars = 11_500
-    reconciler = CodingMemoryReconciler(jev=FakeJev(decide), candidate_limit=20)
+    reconciler = CodingMemoryReconciler(jev=FakeJev(decide))
     ops = await reconciler.reconcile(
         drafts,
-        heads,
+        [heads[i : i + 2] for i in range(len(drafts))],
         source_messages=[{"role": "user", "content": "fix bug " * 400}],
         max_state_chars=max_chars,
         tool_signals=signals,
     )
-    assert len(ops) == 4
+    assert [op.target_memory_id for op in ops] == [h.memory_id for h in heads[:4]]
     assert all(op.action == "ADD" and op.update_type == "OVERRIDE" for op in ops)
-    action_calls = [c for c in calls if any(k.endswith(":action") for k in c[1])]
-    assert len(action_calls) == 1
-    act_state, act_questions = action_calls[0]
-    assert "selected_targets" in act_state
-    assert "tool_signals" in act_state
-    assert len(act_state["current"]) >= 1 and len(act_state["current"]) < len(heads)
-    for qid, q in act_questions.items():
-        assert "state.tool_signals" in q["instructions"]
-        state_len = len(json.dumps(act_state, ensure_ascii=False, default=str))
-        q_len = len(json.dumps({qid: q}, ensure_ascii=False))
-        assert state_len + q_len <= max_chars
+    assert len(calls) == 8
+    for state, questions in calls:
+        (qid, q), = questions.items()
+        idx = int(qid.split(":")[0])
+        assert [d["id"] for d in state["drafts"]] == [idx]
+        if qid.endswith(":target"):
+            assert "source" not in state and "tool_signals" not in state
+            assert [h["memory_id"] for h in state["current"]] == [
+                h.memory_id for h in heads[idx : idx + 2]
+            ]
+        else:
+            assert state["source"] == [{"role": "user", "content": "fix bug " * 400}]
+            assert state["tool_signals"] == signals
+            assert [h["memory_id"] for h in state["current"]] == [heads[idx].memory_id]
+            assert state["selected_targets"] == {str(idx): heads[idx].memory_id}
+            assert "state.tool_signals" in q["instructions"]
+        assert sum(len(json.dumps(o, ensure_ascii=False)) for o in (state, questions)) <= max_chars
 
 
 async def test_procedure_writer_empty_tool_signals_list_falls_back_to_raw_and_messages(
@@ -1132,125 +1162,47 @@ def test_compact_tool_signals_renumbers_seq_after_transient_filter_and_preserves
     assert [s["seq"] for s in compacted_many[:7]] == [0, 1, 2, 3, 4, 5, 12]
 
 
-async def test_reconciler_accounts_for_long_custom_memory_ids_in_selected_targets_budget():
-    """Custom memory_ids longer than 36 chars are reflected in selected_targets stub sizing."""
-    from memhub.coding.types import CodingMemory
-
-    long_id_prefix = "custom-long-procedure-id-" + ("z" * 60)
-    heads = [
-        CodingMemory(
-            memory_id=f"{long_id_prefix}-{i:02d}",
-            user_id="u",
-            task=f"Proc {i}: " + ("k" * 160),
-            solution="x" * 600,
-            workspace_id="/repo",
-            branch="main",
-        )
-        for i in range(10)
-    ]
-    drafts = [
-        CodingMemoryDraft(
-            task=f"Draft {i}",
-            solution="updated fix " + ("y" * 100),
-            workspace_id="/repo",
-            branch="main",
-        )
-        for i in range(4)
-    ]
-    calls: list[tuple[dict, dict]] = []
-
-    def decide(*, state, questions):
-        calls.append((state, questions))
-        out = {}
-        for qid, q in questions.items():
-            if qid.endswith(":target"):
-                offered = [k for k in q["criteria"] if k not in ("NONE", "MULTIPLE")]
-                out[qid] = offered[0]
-            elif qid.endswith(":action"):
-                out[qid] = "ADD_OVERRIDE"
-        return out
-
-    max_chars = 10_500
-    reconciler = CodingMemoryReconciler(jev=FakeJev(decide), candidate_limit=20)
-    ops = await reconciler.reconcile(
-        drafts,
-        heads,
-        source_messages=[{"role": "user", "content": "fix bug " * 300}],
-        max_state_chars=max_chars,
-        tool_signals=[{"seq": 0, "tool": "execute", "target": "pytest -q", "ok": True, "exit_code": 0}],
-    )
-    assert len(ops) == 4
-    action_calls = [c for c in calls if any(k.endswith(":action") for k in c[1])]
-    assert len(action_calls) == 1
-    act_state, act_questions = action_calls[0]
-    for qid, q in act_questions.items():
-        state_len = len(json.dumps(act_state, ensure_ascii=False, default=str))
-        q_len = len(json.dumps({qid: q}, ensure_ascii=False))
-        assert state_len + q_len <= max_chars
-
-
-class _ConcurrencyProbe(FakeJev):
-    """FakeJev that records how many evaluate calls overlap."""
-
-    def __init__(self, responses):
-        super().__init__(responses)
-        self.in_flight = 0
-        self.peak = 0
-
-    async def evaluate(self, *, state, questions):
-        self.in_flight += 1
-        self.peak = max(self.peak, self.in_flight)
-        await asyncio.sleep(0.01)
-        try:
-            return await super().evaluate(state=state, questions=questions)
-        finally:
-            self.in_flight -= 1
-
-
-async def test_candidate_filter_pages_run_together():
-    from memhub.coding.types import CodingMemory
-
-    heads = [
-        CodingMemory(memory_id=f"h-{i}", user_id="u", task=f"t{i}") for i in range(6)
-    ]
+async def test_action_budget_accounts_for_json_escaped_evidence():
     draft = CodingMemoryDraft(task="t", solution="s")
-
-    def decide(*, state, questions):
-        # Screening questions get INCLUDE; target/action questions take FakeJev's default.
-        return {q: ("INCLUDE" if q.startswith("h-") else None) for q in questions}
-
-    probe = _ConcurrencyProbe(decide)
-    reconciler = CodingMemoryReconciler(jev=probe, candidate_limit=2)
-    ops = await reconciler.reconcile(
-        [draft], heads, source_messages=[{"role": "user", "content": "x"}]
+    jev = FakeJev()
+    source = [{"role": "user", "content": 'head' + '"' * 4_000 + 'tail'}]
+    await CodingMemoryReconciler(jev=jev).reconcile(
+        [draft], [[]], source_messages=source, max_state_chars=4_000,
     )
-    assert probe.peak == 3  # 6 heads in pages of 2, screened together
-    assert len(ops) == 1
+    call, = jev.calls
+    content = call["state"]["source"][0]["content"]
+    assert content.startswith("head") and content.endswith("tail")
+    assert "elided" in content
+    assert sum(len(json.dumps(o, ensure_ascii=False)) for o in call.values()) <= 4_000
 
 
-async def test_multiple_expansions_run_together():
-    from memhub.coding.types import CodingMemory
+async def test_action_budget_fails_before_sending_oversized_draft():
+    draft = CodingMemoryDraft(task="t", solution="x" * 5_000)
+    jev = FakeJev()
+    with pytest.raises(CodingDecisionError, match="action exceeds"):
+        await CodingMemoryReconciler(jev=jev).reconcile(
+            [draft], [[]], source_messages=[{"role": "user", "content": "x"}],
+            max_state_chars=4_000,
+        )
+    assert not jev.calls
 
+
+async def test_multiple_adjudication_sends_one_head_at_a_time():
     heads = [CodingMemory(memory_id=i, user_id="u", task=i) for i in ("a", "b")]
-    drafts = [
-        CodingMemoryDraft(task="t1", solution="s1"),
-        CodingMemoryDraft(task="t2", solution="s2"),
-    ]
-
-    def decide(*, state, questions):
-        if any(k.endswith(":target") for k in questions):
-            return {k: "MULTIPLE" for k in questions}
-        if any(k.endswith(":action") for k in questions):
-            return {k: "ADD_OVERRIDE" for k in questions}
-        # Expansion: each draft includes exactly head "a".
-        return {q: ("INCLUDE" if q.endswith(":a") else "EXCLUDE") for q in questions}
-
-    probe = _ConcurrencyProbe(decide)
-    ops = await CodingMemoryReconciler(jev=probe).reconcile(
-        drafts, heads, source_messages=[{"role": "user", "content": "x"}]
+    draft = CodingMemoryDraft(task="t", solution="s")
+    jev = FakeJev({
+        "0:target": "MULTIPLE", "0:action": "ADD_OVERRIDE",
+        "0:a": "INCLUDE", "0:b": "EXCLUDE",
+    })
+    ops = await CodingMemoryReconciler(jev=jev).reconcile(
+        [draft], [heads], source_messages=[{"role": "user", "content": "x"}]
     )
-    assert probe.peak == 2  # both drafts' expansions asked together
+    cases = {next(iter(c["questions"])): c["state"] for c in jev.calls}
+    for head in heads:
+        state = cases[f"0:{head.memory_id}"]
+        assert "source" not in state
+        assert [m["memory_id"] for m in state["current"]] == [head.memory_id]
+    assert [m["memory_id"] for m in cases["0:action"]["current"]] == ["a"]
     assert [(op.action, op.update_type, op.target_memory_id) for op in ops] == [
-        ("ADD", "OVERRIDE", "a"),
         ("ADD", "OVERRIDE", "a"),
     ]

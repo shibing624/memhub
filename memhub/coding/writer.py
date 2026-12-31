@@ -27,6 +27,7 @@ from memhub.coding.types import (
     CodingMemory,
     CodingMemoryDraft,
     CodingReconcileOp,
+    version_boundary,
 )
 from memhub.errors import StaleDecisionError
 from memhub.isolation import build_filter
@@ -68,7 +69,9 @@ def _settle(ops: list[CodingReconcileOp]) -> list[CodingReconcileOp]:
             if i == best:
                 continue
             if ops[i].action == "ADD":
-                out[i] = replace(ops[i], update_type="SUPPLEMENT", target_memory_id=None)
+                out[i] = replace(
+                    ops[i], update_type="SUPPLEMENT", target_memory_id=None
+                )
             else:
                 out[i] = replace(
                     ops[i],
@@ -84,47 +87,106 @@ class ProcedureWriter:
         self.factory = factory
         settings = factory.settings
         self.extractor = CodingMemoryExtractor(llm=factory.llm)
-        self.reconciler = CodingMemoryReconciler(
-            jev=factory.jev, candidate_limit=min(settings.reconcile_candidate_limit, 253)
-        )
+        self.reconciler = CodingMemoryReconciler(jev=factory.jev)
         self.source_max_chars = settings.procedure_source_max_chars
-        self.decision_max_state_chars = settings.jev_max_question_chars
+        self.decision_max_state_chars = min(
+            settings.jev_max_question_chars, settings.jev_max_request_chars
+        )
 
     @staticmethod
     def request_key(raw: MemoryNode, request_id: str) -> str:
         return f"procedure:{raw.node_id}:{request_id}"
 
-    def _scope_nodes(self, scope: tuple[str, str, str]) -> list[MemoryNode]:
+    def _shortlists(
+        self,
+        scope: tuple[str, str, str],
+        drafts: list[CodingMemoryDraft],
+        embeddings: list[list[float]],
+    ) -> tuple[list[list[CodingMemory]], dict[str, list[CodingMemory]]]:
+        if not drafts:
+            return [], {}
         where = build_filter(
             app_ids=[scope[0]],
             user_id=scope[1],
             agent_ids=[scope[2]],
             layers=[Layer.L1_FACT],
             statuses=[MemoryStatus.ACTIVE],
+            kinds=[PROCEDURE_KIND],
         )
-        where["kind"] = PROCEDURE_KIND
-        return self.factory.vector.get_many(where, limit=None)
+        vector = self.factory.vector
+        boundaries = {version_boundary(draft) for draft in drafts}
+        groups = {boundary: {} for boundary in boundaries}
+        for node in vector.get_metadata_nodes(where):
+            memory = CodingMemory.from_node(node)
+            boundary = version_boundary(memory)
+            if boundary in groups:
+                groups[boundary][memory.memory_id] = memory
 
-    def snapshot(
-        self, scope: tuple[str, str, str]
-    ) -> tuple[list[CodingMemory], dict[str, list[dict]]]:
-        """Current heads of the scope and, per head, every ancestor version."""
-        nodes = {n.node_id: CodingMemory.from_node(n) for n in self._scope_nodes(scope)}
-        heads = [m for m in nodes.values() if m.is_latest]
-        histories: dict[str, list[dict]] = {}
-        for head in heads:
-            seen: dict[str, CodingMemory] = {}
-            pending = list(head.supersedes)
-            while pending:
-                old_id = pending.pop()
-                if old_id in seen or old_id not in nodes:
-                    continue
-                seen[old_id] = nodes[old_id]
-                pending.extend(nodes[old_id].supersedes)
-            if seen:
-                histories[head.memory_id] = [m.to_dict() for m in seen.values()]
-        heads.sort(key=lambda m: (m.created_at, m.memory_id), reverse=True)
-        return heads, histories
+        # Chroma cannot filter nested procedure metadata. Use eligible IDs as
+        # a filter before ranking, without changing the on-disk schema.
+        target_limit = 8
+        shortlists: list[list[CodingMemory]] = []
+        histories: dict[str, list[CodingMemory]] = {}
+        for draft, embedding in zip(drafts, embeddings, strict=True):
+            group = groups[version_boundary(draft)]
+            heads = [m.memory_id for m in group.values() if m.is_latest]
+            if not heads:
+                shortlists.append([])
+                continue
+            hits = vector.query(
+                embedding=embedding,
+                where=where | {"node_id": {"$in": heads}},
+                top_k=target_limit,
+            )
+            scores = {hit.node_id: hit.score for hit in hits}
+            # An ancestor may match wording that the current head no longer uses.
+            # Its score can promote the current descendant, never the ancestor.
+            bridges: dict[str, list[str]] = {}
+            old_versions: dict[str, list[CodingMemory]] = {}
+            for head in heads:
+                seen = {head}
+                pending = list(group[head].supersedes)
+                while pending:
+                    old_id = pending.pop()
+                    if old_id in seen or old_id not in group or group[old_id].is_latest:
+                        continue
+                    old = group[old_id]
+                    seen.add(old_id)
+                    bridges.setdefault(old_id, []).append(head)
+                    old_versions.setdefault(head, []).append(old)
+                    pending.extend(old.supersedes)
+            if bridges:
+                old_hits = vector.query(
+                    embedding=embedding,
+                    where=where | {"node_id": {"$in": list(bridges)}},
+                    top_k=target_limit,
+                )
+                matched = {hit.node_id: hit.score for hit in old_hits}
+                for old_id, score in matched.items():
+                    for head in bridges[old_id]:
+                        scores[head] = max(scores.get(head, score), score)
+            else:
+                matched = {}
+            selected = sorted(scores, key=scores.__getitem__, reverse=True)[
+                :target_limit
+            ]
+            shortlists.append([group[head] for head in selected])
+            for head in selected:
+                versions = old_versions.get(head, [])
+                if versions:
+                    remembered = {m.memory_id: m for m in histories.get(head, [])}
+                    prioritized = sorted(
+                        (m for m in versions if m.memory_id in matched),
+                        key=lambda m: matched[m.memory_id],
+                        reverse=True,
+                    )
+                    histories[head] = list(
+                        {
+                            m.memory_id: m
+                            for m in [*prioritized, *remembered.values(), *versions]
+                        }.values()
+                    )
+        return shortlists, histories
 
     async def write(
         self,
@@ -175,41 +237,42 @@ class ProcedureWriter:
             session_id=raw.session_id,
             tool_signals=signals,
         )
+        embeddings = (
+            await self.factory.embed.embed_batch(
+                [draft.index_text() for draft in drafts]
+            )
+            if drafts
+            else []
+        )
         scope = (raw.app_id, raw.user_id, raw.agent_id)
-        # Same per-scope decision lock as the chat path: a concurrent write sees
-        # the heads this one commits instead of planning against stale ones.
+        # Rank and decide against the heads visible under the per-scope decision lock.
         async with self.factory.commit_locks.get("decision::" + "::".join(scope)):
-            heads, histories = await asyncio.to_thread(self.snapshot, scope)
+            candidates, histories = await asyncio.to_thread(
+                self._shortlists, scope, drafts, embeddings
+            )
             ops = await self.reconciler.reconcile(
                 drafts,
-                heads,
+                candidates,
                 source_messages=source,
                 history_versions=histories,
                 max_state_chars=self.decision_max_state_chars,
                 tool_signals=signals,
             )
+            revisions = {m.memory_id: m.revision for heads in candidates for m in heads}
             return await self._commit(
-                _settle(ops), drafts, heads, raw, scope, request_key
+                _settle(ops), drafts, embeddings, revisions, raw, scope, request_key
             )
 
     async def _commit(
         self,
         ops: list[CodingReconcileOp],
         drafts: list[CodingMemoryDraft],
-        heads: list[CodingMemory],
+        embeddings: list[list[float]],
+        revisions: dict[str, int],
         raw: MemoryNode,
         scope: tuple[str, str, str],
         request_key: str,
     ) -> ProcedureOutcome:
-        revisions = {m.memory_id: m.revision for m in heads}
-        adds = [op for op in ops if op.action == "ADD"]
-        embeddings = (
-            await self.factory.embed.embed_batch(
-                [drafts[op.draft_idx].index_text() for op in adds]
-            )
-            if adds
-            else []
-        )
         nodes: list[MemoryNode] = []
         archives: list[str] = []
         expected: dict[str, int] = {}
@@ -239,7 +302,7 @@ class ProcedureWriter:
                         memory_at=raw.memory_at,
                         tags=list(draft.files),
                         supersedes=[target] if retires else [],
-                        embedding=embeddings[adds.index(op)],
+                        embedding=embeddings[op.draft_idx],
                         custom={
                             # Stored whole (None kept): the reader requires every field.
                             "procedure": asdict(draft.detail()),
@@ -285,7 +348,9 @@ class ProcedureWriter:
             decisions=[d.to_dict() for d in decisions],
         )
         if not ok:
-            raise StaleDecisionError("procedure targets changed concurrently; retry write")
+            raise StaleDecisionError(
+                "procedure targets changed concurrently; retry write"
+            )
         return ProcedureOutcome(
             coding=True,
             node_ids=[n.node_id for n in nodes],
