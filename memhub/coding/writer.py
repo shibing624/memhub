@@ -9,8 +9,11 @@ feed the same System 2 digest.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from dataclasses import asdict, dataclass, field, replace
+
+from openai import APIError
 
 from memhub.coding.extractor import CodingMemoryExtractor, CombinedExtraction
 from memhub.coding.judge import classify_messages_is_coding
@@ -24,6 +27,7 @@ from memhub.coding.reconciler import CodingMemoryReconciler
 from memhub.coding.types import (
     PROCEDURE_KIND,
     RETIRING_UPDATES,
+    CodingDecisionError,
     CodingMemory,
     CodingMemoryDraft,
     CodingReconcileOp,
@@ -157,15 +161,19 @@ class ProcedureWriter:
             return None
         if not attempt.coding:
             return None
+        signals = self._signals(messages, raw, tool_signals)
         try:
             attempt.extracted = await self.extractor.extract_combined(
-                attempt.source,
-                current_time=current_time,
-                tool_signals=self._signals(messages, raw, tool_signals),
+                attempt.source, current_time=current_time, tool_signals=signals
             )
-        except LLMOutputTruncatedError:
-            # A combined reply did not fit. Use the normal chat extractor and
-            # the procedure extractor (which can split on output truncation).
+        except (
+            APIError,
+            json.JSONDecodeError,
+            CodingDecisionError,
+            LLMOutputTruncatedError,
+        ):
+            # Do not repeat the combined request. Let the independent extractors
+            # run in order so chat can commit before the procedure is attempted.
             return None
         return attempt.extracted.chat
 

@@ -13,6 +13,7 @@ import httpx
 import pytest
 import respx
 from conftest import FakeEmbedService, FakeJev, FakeLLMClient
+from openai import APIConnectionError, RateLimitError
 
 from memhub import MemoryClient
 from memhub.coding.extractor import CodingMemoryExtractor
@@ -338,15 +339,36 @@ async def test_combined_empty_procedure_is_successful_and_replays(
     await c.aclose()
 
 
-@pytest.mark.parametrize("fallback", ["long_source", "truncated_output"])
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        "long_source",
+        "truncated_output",
+        "malformed_chat",
+        "invalid_gateway_json",
+        "connection_error",
+        "rate_limit",
+    ],
+)
 async def test_combined_fallback_preserves_ordinary_chat(
     tmp_storage, fake_embed, fallback
 ):
     def procedure_generate(*, system, user):
-        if '"chat"' in system:
-            assert fallback == "truncated_output"
+        if '"chat"' not in system:
+            return {"candidates": [CANDIDATE]}
+        if fallback == "malformed_chat":
+            return {"chat": {"facts": "wrong shape"}, "candidates": [CANDIDATE]}
+        if fallback == "truncated_output":
             raise LLMOutputTruncatedError("combined response truncated")
-        return {"candidates": [CANDIDATE]}
+        if fallback == "invalid_gateway_json":
+            raise json.JSONDecodeError("invalid gateway response", "", 0)
+        request = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        if fallback == "connection_error":
+            raise APIConnectionError(request=request)
+        assert fallback == "rate_limit"
+        raise RateLimitError(
+            "rate limited", response=httpx.Response(429, request=request), body=None
+        )
 
     def chat_generate(*, system, user):
         assert middle in user
@@ -365,10 +387,15 @@ async def test_combined_fallback_preserves_ordinary_chat(
         procedure_combined_extraction=True,
         procedure_source_max_chars=180 if fallback == "long_source" else 1_000,
     )
-    r = await c.add(messages=messages, user_id="u")
-    assert (
-        r.scene == "coding" and len(r.extra_node_ids) == 2 and len(r.procedure_ids) == 1
-    )
+    kwargs = {"messages": messages, "user_id": "u", "request_id": "fallback"}
+    r = await c.add(**kwargs)
+    assert r.scene == "coding" and r.commit_passed and len(r.procedure_ids) == 1
+    (chat_id,) = set(r.extra_node_ids) - set(r.procedure_ids)
+    chat = c.factory.vector.get(chat_id)
+    assert chat.content == CHAT_CANDIDATES["facts"][0]["content"]
+    assert chat.custom["source_ids"] == [r.memory_id]
+    replayed = await c.add(**kwargs)
+    assert replayed.extra_node_ids == r.extra_node_ids
     assert len(llm.calls) == (2 if fallback == "long_source" else 3)
     assert len(scene_calls(jev)) == 1
     await c.aclose()
