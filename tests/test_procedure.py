@@ -8,6 +8,7 @@ dual-mode digest coverage through the public ``MemoryClient``.
 
 import asyncio
 import json
+import tempfile
 
 import httpx
 import pytest
@@ -399,6 +400,31 @@ async def test_combined_fallback_preserves_ordinary_chat(
     assert len(llm.calls) == (2 if fallback == "long_source" else 3)
     assert len(scene_calls(jev)) == 1
     await c.aclose()
+
+
+async def test_combined_shares_scene_and_evidence_with_independent_path(
+    tmp_storage, fake_embed
+):
+    messages = trajectory()
+    messages[1]["content"] += " <private>private notes</private>"
+    observed = {}
+    for combined in (False, True):
+        with tempfile.TemporaryDirectory() as storage:
+            jev = FakeJev({"scene": "CODING"})
+            llm = FakeLLMClient(
+                {"json": {"chat": CHAT_CANDIDATES, "candidates": [CANDIDATE]}}
+            )
+            c = client(
+                storage, fake_embed, jev, llm, procedure_combined_extraction=combined
+            )
+            await c.add(messages=messages, user_id="u", request_id="aligned")
+            observed[combined] = (
+                scene_calls(jev)[0]["state"],
+                json.loads(llm.calls[0]["user"])["dialogue"] if combined else None,
+            )
+            await c.aclose()
+    assert observed[True][0] == observed[False][0]
+    assert observed[True][1] == observed[False][0]["messages"]
 
 
 async def test_procedures_are_a_separate_search_group(tmp_storage, fake_embed):

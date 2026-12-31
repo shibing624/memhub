@@ -38,7 +38,7 @@ from memhub.isolation import build_filter
 from memhub.providers.llm import LLMOutputTruncatedError
 from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
-from memhub.sdk_models import ChatMessage, MemoryDecision
+from memhub.sdk_models import MemoryDecision
 from memhub.types import Layer, MemoryNode, MemoryStatus
 
 
@@ -116,16 +116,20 @@ class ProcedureWriter:
         return f"procedure:{raw.node_id}:{request_id}"
 
     def prepare_combined(
-        self, messages: list[ChatMessage]
+        self, messages: list[dict]
     ) -> CombinedProcedureAttempt | None:
-        # The procedure budget must not truncate dialogue that normal chat would read.
-        if not messages or (
+        # Use the same dialogue as the independent procedure path so scene
+        # decisions, combined citations and adjudication evidence stay aligned.
+        if not messages:
+            return None
+        dialogue = coding_dialogue(messages)
+        if (
             self.source_max_chars > 0
-            and sum(len(message.content) for message in messages)
+            and sum(len(message.get("content") or "") for message in dialogue)
             > self.source_max_chars
         ):
             return None
-        return CombinedProcedureAttempt([message.to_dict() for message in messages])
+        return CombinedProcedureAttempt(fit_dialogue(dialogue, self.source_max_chars))
 
     async def _is_coding(self, source: list[dict]) -> bool:
         with usage_stage("coding_scene_jev"):

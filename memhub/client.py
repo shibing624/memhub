@@ -360,7 +360,7 @@ class MemoryClient:
         if trajectory is not None and self.settings.procedure_combined_extraction:
             # Share the already scrubbed dialogue with procedure adjudication so
             # evidence indices cannot drift.
-            attempt = self.procedures.prepare_combined(normalized or [])
+            attempt = self.procedures.prepare_combined(trajectory)
             if attempt is not None:
                 write_kwargs["extract_chat"] = partial(
                     self.procedures.extract_chat,
