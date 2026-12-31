@@ -2,7 +2,6 @@
 
 import json
 import math
-from dataclasses import dataclass
 from typing import Any
 
 from memhub.coding.preproc import compact_tool_signals
@@ -14,7 +13,7 @@ from memhub.coding.types import (
 from memhub.providers.llm import LLMClient, LLMOutputTruncatedError
 from memhub.providers.usage import usage_stage
 
-_PROCEDURE_INSTRUCTIONS = """Generate candidate procedure memories from the source JSON.
+_EXTRACT_PROMPT = """Generate candidate procedure memories from the source JSON.
 The source is a coding session between a user and a coding agent: either a JSON
 array of dialogue turns (user requests and the assistant's answers; raw tool output
 is left out), or an object {"dialogue": [...], "tool_signals": [...]} where
@@ -62,9 +61,9 @@ Write generated prose in the language of the user's request, not the assistant's
 For a Chinese request (including Traditional Chinese), write task, solution,
 boundary_envs and paraphrased search keys in Simplified Chinese; keep technical
 literals and verbatim quoted search keys unchanged.
-"""
 
-_PROCEDURE_SCHEMA = """- task: string, a short, self-contained question about the component and problem
+Output a JSON object {"candidates": [...]}, each candidate an object with:
+- task: string, a short, self-contained question about the component and problem
 - search_keys: array of strings, alternative phrasings of the task: the user's own
   wording of the problem (verbatim when the source has it), the exact error message
   or symptom, and a short rephrasing someone would search for later
@@ -81,55 +80,6 @@ verbatim search keys may keep "為什麼同步失敗". Check that all generated 
 Simplified Chinese before returning.
 """
 
-_EXTRACT_PROMPT = (
-    _PROCEDURE_INSTRUCTIONS
-    + '\nOutput a JSON object {"candidates": [...]}, each candidate an object with:\n'
-    + _PROCEDURE_SCHEMA
-)
-_COMBINED_PROMPT = (
-    "The procedure rules below apply only to candidates, not ordinary chat memories.\n"
-    + _PROCEDURE_INSTRUCTIONS
-    + """
-Generate ordinary chat memories independently from the reusable procedures.
-For chat, use ONLY the dialogue, never tool_signals as chat evidence. Extract faithful,
-atomic and reusable personal/project facts and explicit plans, not incidental progress.
-Keep supported details (names, exact literals, values/units, conditions, exceptions,
-negation and reasons); preserve who stated them, including whether an assistant claim
-is only advice. Do not infer traits or plans from a one-off request. Never generalize a
-project rule to a standing personal preference. Do not repeat candidates within chat.
-Use the same language as the user's prose (Simplified Chinese for Chinese).
-Use current_time only to resolve explicitly stated relative dates. For an explicit
-validity exception include valid_from/valid_until (YYYY-MM-DD) and temporal_scope
-(the source wording); otherwise omit those fields. A scheduled event is not a validity
-window. For a withdrawal/forget request, do not write the withdrawn detail as memory;
-write one fact stating the user withdrew it and not to use it.
-
-Return exactly one JSON object with this envelope (empty arrays are valid):
-{"chat":{"identity":[],"facts":[],"intentions":[],"basic_info":{}},"candidates":[]}
-Each chat item has content (standalone sentence) and speaker ("user" or "assistant").
-identity is stable user attributes/preferences; facts is events, project facts/rules
-and concrete details; intentions is what the user explicitly plans to do. Keep
-basic_info empty. Candidates are independent across chat and procedure; do not omit a
-chat fact merely because a procedure uses it, or vice versa.
-
-Each item in candidates is a procedure object with:
-"""
-    + _PROCEDURE_SCHEMA
-    + """
-Each procedure may include source_message_ids, a list of zero-based positions in the
-supplied dialogue array for turns supporting the rule, correction, or validation. Use
-only positions in that array, never tool_signals sequence numbers. Omit if unsure.
-"""
-)
-
-
-@dataclass(frozen=True)
-class CombinedExtraction:
-    chat: dict
-    # Kept unparsed until chat commits: malformed procedures must not lose chat work.
-    procedure_candidates: Any
-
-
 # A long session can hold more procedures than one completion's ``max_tokens``
 # can write out; the source is then halved and each half extracted on its own,
 # down to this many messages.
@@ -139,41 +89,6 @@ _MIN_SPLIT_MESSAGES = 2
 class CodingMemoryExtractor:
     def __init__(self, *, llm: LLMClient) -> None:
         self.llm = llm
-
-    async def extract_combined(
-        self,
-        messages: list[dict],
-        *,
-        current_time: str,
-        tool_signals: list[dict[str, Any]] | None = None,
-    ) -> CombinedExtraction:
-        payload = {
-            "current_time": current_time,
-            "dialogue": messages,
-            "tool_signals": compact_tool_signals(tool_signals),
-        }
-        # No source slicing here: the combined path is a single generation and
-        # the procedure indices refer to exactly the supplied dialogue.
-        with usage_stage("combined_extract"):
-            data = await self.llm.chat_json(
-                system=_COMBINED_PROMPT,
-                user=json.dumps(payload, ensure_ascii=False),
-                temperature=0.0,
-                retries=0,
-            )
-        chat = data.get("chat") if isinstance(data, dict) else None
-        if (
-            not isinstance(chat, dict)
-            or any(
-                not isinstance(chat.get(key, []), list)
-                for key in ("identity", "facts", "intentions")
-            )
-            or not isinstance(chat.get("basic_info", {}), dict)
-        ):
-            raise CodingDecisionError(
-                'combined extraction requires a valid "chat" object'
-            )
-        return CombinedExtraction(chat, data.get("candidates"))
 
     async def extract(
         self,
@@ -187,28 +102,6 @@ class CodingMemoryExtractor:
     ) -> list[CodingMemoryDraft]:
         compact = compact_tool_signals(tool_signals)
         items = await self._candidates(messages, tool_signals=compact)
-        return self.drafts_from_candidates(
-            items,
-            files=files,
-            workspace_id=workspace_id,
-            branch=branch,
-            session_id=session_id,
-        )
-
-    def drafts_from_candidates(
-        self,
-        items: Any,
-        *,
-        files: list[str],
-        workspace_id: str | None = None,
-        branch: str | None = None,
-        session_id: str = "",
-        source_size: int | None = None,
-    ) -> list[CodingMemoryDraft]:
-        if not isinstance(items, list):
-            raise CodingDecisionError(
-                'coding extraction requires a {"candidates": [...]} object'
-            )
         drafts: list[CodingMemoryDraft] = []
         for item in items:
             if not isinstance(item, dict):
@@ -243,25 +136,9 @@ class CodingMemoryExtractor:
                     branch=branch,
                     session_id=session_id,
                     files=list(files),
-                    source_message_ids=self._source_ids(
-                        item.get("source_message_ids"), source_size
-                    ),
                 )
             )
         return drafts
-
-    @staticmethod
-    def _source_ids(value: Any, source_size: int | None) -> tuple[int, ...]:
-        if (
-            source_size is None
-            or not isinstance(value, list)
-            or any(
-                type(index) is not int or not 0 <= index < source_size
-                for index in value
-            )
-        ):
-            return ()
-        return tuple(dict.fromkeys(value))
 
     async def _candidates(
         self,

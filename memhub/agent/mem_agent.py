@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timezone
 from typing import Any
 
@@ -23,9 +22,6 @@ from memhub.sdk_models import ChatMessage, CommitResult, MemoryDecision
 from memhub.types import Layer, MemoryNode
 
 logger = logging.getLogger("memhub.agent.mem")
-
-# An optional write-local generator; None delegates to the ordinary chat extractor.
-ChatExtraction = Callable[[MemoryNode, str], Awaitable[dict | None]]
 
 
 def _confidence(op: ReconcileOp) -> float:
@@ -307,7 +303,6 @@ class MemAgent:
         messages: list[ChatMessage] | None = None,
         request_id: str = "",
         source_node_ids: list[str] | None = None,
-        extract_chat: ChatExtraction | None = None,
     ) -> tuple[list[str], CommitResult, bool]:
         """Extract, decide and commit.
 
@@ -325,14 +320,12 @@ class MemAgent:
             tz=timezone.utc,
         ).isoformat()
         source_ids = source_node_ids or [raw_node.node_id]
-        extracted = await extract_chat(raw_node, current_time) if extract_chat else None
-        if extracted is None:
-            with usage_stage("chat_extract"):
-                extracted = await self.extractor.extract_system1(
-                    content=content,
-                    current_time=current_time,
-                    current_messages=messages,
-                )
+        with usage_stage("chat_extract"):
+            extracted = await self.extractor.extract_system1(
+                content=content,
+                current_time=current_time,
+                current_messages=messages,
+            )
         self.factory.cache.log_pipeline(
             request_id=request_id,
             stage="EXTRACT",

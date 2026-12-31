@@ -20,7 +20,6 @@ import re
 import time
 import uuid
 from dataclasses import asdict
-from functools import partial
 from typing import Any
 
 from memhub.coding.preproc import (
@@ -29,7 +28,7 @@ from memhub.coding.preproc import (
     has_any_tool_message,
 )
 from memhub.coding.types import PROCEDURE_KIND, revised_procedure
-from memhub.coding.writer import CombinedProcedureAttempt, ProcedureWriter
+from memhub.coding.writer import ProcedureWriter
 from memhub.config import Settings
 from memhub.isolation import build_filter
 from memhub.locks import LockRegistry
@@ -278,13 +277,11 @@ class MemoryClient:
         evidence (``custom["workspace_id"]``), chat or coding, so recall can be
         scoped to a project on every device the store replicates to.
 
-        Cost per add: one candidate generation; a candidate with no similar current
-        head is appended without a Jev call, otherwise one target question and (when a
-        target is chosen) one action question. A tool trace adds one scene question,
-        one procedure generation and its decisions by default. The optional
-        ``procedure_combined_extraction`` uses one generation for both candidate
-        sets on a coding write. ``WriteResult.status`` reports
-        committed / known / raw_only. Batch ``messages`` at session end to reduce cost.
+        Chat candidates are extracted and reconciled first. A tool trace adds a scene
+        question; coding trajectories then use a separate procedure extraction and
+        decision pass. Both extractors can split long inputs. ``WriteResult.status``
+        reports committed / known / raw_only. Batch ``messages`` at session end to
+        reduce cost.
         """
         request_id = request_id or str(uuid.uuid4())
         start = time.perf_counter()
@@ -355,24 +352,7 @@ class MemoryClient:
             "tool_signals": signals,
             "assistant_models": assistant_models,
         }
-        attempt: CombinedProcedureAttempt | None = None
-        combined_lock: asyncio.Lock | contextlib.nullcontext = contextlib.nullcontext()
-        if trajectory is not None and self.settings.procedure_combined_extraction:
-            # Share the already scrubbed dialogue with procedure adjudication so
-            # evidence indices cannot drift.
-            attempt = self.procedures.prepare_combined(trajectory)
-            if attempt is not None:
-                write_kwargs["extract_chat"] = partial(
-                    self.procedures.extract_chat,
-                    attempt=attempt,
-                    messages=trajectory,
-                    tool_signals=signals,
-                )
-                # Prevent an overlapping replay from generating procedures on
-                # its own while the first attempt is still committing them.
-                request_scope = (resolved_app_id, user_id, agent_id, request_id)
-                combined_lock = self._write_locks.get(f"combined::{request_scope!r}")
-        async with self._user_write_lock_ctx(resolved_app_id, user_id), combined_lock:
+        async with self._user_write_lock_ctx(resolved_app_id, user_id):
             result = await self.writer.write(**write_kwargs, messages=normalized)
             procedure = None
             if trajectory is not None:
@@ -384,7 +364,6 @@ class MemoryClient:
                     workspace_id=workspace_id,
                     branch=branch,
                     tool_signals=signals,
-                    attempt=attempt,
                 )
                 if procedure.committed and isinstance(self.writer, System2Writer):
                     self.factory.cache.enqueue_s2_task(

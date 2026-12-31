@@ -9,13 +9,10 @@ feed the same System 2 digest.
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 
-from openai import APIError
-
-from memhub.coding.extractor import CodingMemoryExtractor, CombinedExtraction
+from memhub.coding.extractor import CodingMemoryExtractor
 from memhub.coding.judge import classify_messages_is_coding
 from memhub.coding.preproc import (
     coding_dialogue,
@@ -27,7 +24,6 @@ from memhub.coding.reconciler import CodingMemoryReconciler
 from memhub.coding.types import (
     PROCEDURE_KIND,
     RETIRING_UPDATES,
-    CodingDecisionError,
     CodingMemory,
     CodingMemoryDraft,
     CodingReconcileOp,
@@ -35,7 +31,6 @@ from memhub.coding.types import (
 )
 from memhub.errors import StaleDecisionError
 from memhub.isolation import build_filter
-from memhub.providers.llm import LLMOutputTruncatedError
 from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
 from memhub.sdk_models import MemoryDecision
@@ -51,16 +46,6 @@ class ProcedureOutcome:
     node_ids: list[str] = field(default_factory=list)
     decisions: list[MemoryDecision] = field(default_factory=list)
     committed: bool = False
-
-
-@dataclass
-class CombinedProcedureAttempt:
-    """Write-local state shared by the extraction callback and procedure commit."""
-
-    source: list[dict]
-    coding: bool | None = None
-    scene_error: Exception | None = None
-    extracted: CombinedExtraction | None = None
 
 
 def _settle(ops: list[CodingReconcileOp]) -> list[CodingReconcileOp]:
@@ -103,9 +88,7 @@ class ProcedureWriter:
         self.factory = factory
         settings = factory.settings
         self.extractor = CodingMemoryExtractor(llm=factory.llm)
-        self.reconciler = CodingMemoryReconciler(
-            jev=factory.jev, compact_evidence=settings.procedure_compact_evidence
-        )
+        self.reconciler = CodingMemoryReconciler(jev=factory.jev)
         self.source_max_chars = settings.procedure_source_max_chars
         self.decision_max_state_chars = min(
             settings.jev_max_question_chars, settings.jev_max_request_chars
@@ -114,72 +97,6 @@ class ProcedureWriter:
     @staticmethod
     def request_key(raw: MemoryNode, request_id: str) -> str:
         return f"procedure:{raw.node_id}:{request_id}"
-
-    def prepare_combined(
-        self, messages: list[dict]
-    ) -> CombinedProcedureAttempt | None:
-        # Use the same dialogue as the independent procedure path so scene
-        # decisions, combined citations and adjudication evidence stay aligned.
-        if not messages:
-            return None
-        dialogue = coding_dialogue(messages)
-        if (
-            self.source_max_chars > 0
-            and sum(len(message.get("content") or "") for message in dialogue)
-            > self.source_max_chars
-        ):
-            return None
-        return CombinedProcedureAttempt(fit_dialogue(dialogue, self.source_max_chars))
-
-    async def _is_coding(self, source: list[dict]) -> bool:
-        with usage_stage("coding_scene_jev"):
-            return await classify_messages_is_coding(source, self.factory.jev)
-
-    @staticmethod
-    def _signals(
-        messages: list[dict], raw: MemoryNode, tool_signals: list[dict] | None
-    ) -> list[dict] | None:
-        return (
-            tool_signals
-            or (raw.custom or {}).get("tool_signals")
-            or extract_tool_signals(messages)
-            or None
-        )
-
-    async def extract_chat(
-        self,
-        raw: MemoryNode,
-        current_time: str,
-        *,
-        attempt: CombinedProcedureAttempt,
-        messages: list[dict],
-        tool_signals: list[dict] | None,
-    ) -> dict | None:
-        """Generate both candidate sets after L0 has been persisted."""
-        try:
-            attempt.coding = await self._is_coding(attempt.source)
-        except Exception as exc:  # noqa: BLE001 - re-raised after the chat commit
-            # Before combining, a scene failure happened after chat committed.
-            # Keep that behavior by letting chat finish and surfacing it there.
-            attempt.scene_error = exc
-            return None
-        if not attempt.coding:
-            return None
-        signals = self._signals(messages, raw, tool_signals)
-        try:
-            attempt.extracted = await self.extractor.extract_combined(
-                attempt.source, current_time=current_time, tool_signals=signals
-            )
-        except (
-            APIError,
-            json.JSONDecodeError,
-            CodingDecisionError,
-            LLMOutputTruncatedError,
-        ):
-            # Do not repeat the combined request. Let the independent extractors
-            # run in order so chat can commit before the procedure is attempted.
-            return None
-        return attempt.extracted.chat
 
     def _shortlists(
         self,
@@ -281,7 +198,6 @@ class ProcedureWriter:
         workspace_id: str | None = None,
         branch: str | None = None,
         tool_signals: list[dict] | None = None,
-        attempt: CombinedProcedureAttempt | None = None,
     ) -> ProcedureOutcome:
         """Decide and commit the procedures of one trajectory.
 
@@ -300,38 +216,26 @@ class ProcedureWriter:
         # Only the dialogue and compact objective tool_signals are judged
         # material: raw tool output is left out so long coding sessions stay
         # inside the extractor and Jev budgets.
-        if attempt is not None and attempt.scene_error is not None:
-            raise attempt.scene_error
-        source = (
-            attempt.source
-            if attempt is not None
-            else fit_dialogue(coding_dialogue(messages), self.source_max_chars)
-        )
-        coding = attempt.coding if attempt is not None else None
-        if coding is None:
-            coding = await self._is_coding(source)
+        source = fit_dialogue(coding_dialogue(messages), self.source_max_chars)
+        with usage_stage("coding_scene_jev"):
+            coding = await classify_messages_is_coding(source, self.factory.jev)
         if not coding:
             # Not coding is re-decided on retry; nothing is recorded.
             return ProcedureOutcome(coding=False)
-        signals = self._signals(messages, raw, tool_signals)
-        draft_context = {
-            "files": extract_files(messages),
-            "workspace_id": workspace_id,
-            "branch": branch,
-            "session_id": raw.session_id,
-        }
-        if attempt is not None and attempt.extracted is not None:
-            drafts = self.extractor.drafts_from_candidates(
-                attempt.extracted.procedure_candidates,
-                source_size=len(source),
-                **draft_context,
-            )
-        else:
-            # A retry may already have the completed chat plan. Generate only
-            # the unfinished procedure side, with the original procedure path.
-            drafts = await self.extractor.extract(
-                source, tool_signals=signals, **draft_context
-            )
+        signals = (
+            tool_signals
+            or (raw.custom or {}).get("tool_signals")
+            or extract_tool_signals(messages)
+            or None
+        )
+        drafts = await self.extractor.extract(
+            source,
+            files=extract_files(messages),
+            workspace_id=workspace_id,
+            branch=branch,
+            session_id=raw.session_id,
+            tool_signals=signals,
+        )
         with usage_stage("candidate_embed"):
             embeddings = (
                 await self.factory.embed.embed_batch(

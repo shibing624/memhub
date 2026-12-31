@@ -49,7 +49,6 @@ class CodingMemoryDraft:
     branch: str | None = None
     session_id: str = ""
     files: list[str] = field(default_factory=list)
-    source_message_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {

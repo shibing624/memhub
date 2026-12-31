@@ -8,7 +8,7 @@ import json
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 
-from memhub.agent.mem_agent import ChatExtraction, MemAgent
+from memhub.agent.mem_agent import MemAgent
 from memhub.errors import IdempotencyConflictError
 from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
@@ -66,7 +66,6 @@ class MemoryWriter:
         workspace_remote: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
-        extract_chat: ChatExtraction | None = None,
     ) -> WriterOutcome:
         scope = (app_id, user_id, agent_id)
         key = "request:" + json.dumps([scope, request_id])
@@ -117,7 +116,6 @@ class MemoryWriter:
                 raw_node=raw,
                 messages=messages,
                 request_id=request_id,
-                extract_chat=extract_chat,
             )
             result = _outcome(raw.node_id, commit, ephemeral, ids)
             self.factory.cache.set_request_outcome(

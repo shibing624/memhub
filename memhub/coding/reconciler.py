@@ -13,7 +13,7 @@ from memhub.coding.types import (
     CodingReconcileOp,
     version_boundary,
 )
-from memhub.providers.jev import DecisionProvider, JevAnswer
+from memhub.providers.jev import DecisionProvider
 from memhub.providers.usage import usage_stage
 
 _ACTIONS = {
@@ -170,35 +170,9 @@ def _action_question(
     }
 
 
-def _cited_evidence(draft: CodingMemoryDraft, source: list[dict]) -> list[dict]:
-    ids = draft.source_message_ids
-    if not ids or any(
-        type(idx) is not int or not 0 <= idx < len(source) for idx in ids
-    ):
-        return source
-    # Keep the entire user/assistant exchange around each cited message, so the
-    # prose and its qualifications are not separated by extraction's citations.
-    start = 0
-    bounds = []
-    for idx, message in enumerate(source):
-        if idx and message.get("role") == "user":
-            bounds.append((start, idx))
-            start = idx
-    bounds.append((start, len(source)))
-    return [
-        message
-        for start, end in bounds
-        if any(start <= idx < end for idx in ids)
-        for message in source[start:end]
-    ]
-
-
 class CodingMemoryReconciler:
-    def __init__(
-        self, *, jev: DecisionProvider, compact_evidence: bool = False
-    ) -> None:
+    def __init__(self, *, jev: DecisionProvider) -> None:
         self.jev = jev
-        self.compact_evidence = compact_evidence
 
     async def reconcile(
         self,
@@ -230,39 +204,20 @@ class CodingMemoryReconciler:
                 )
             }
 
-            async def adjudicate(source: list[dict], stage: str) -> JevAnswer:
-                state = {
-                    **draft_state,
-                    "current": [dict(selected, history_versions=[])]
-                    if selected
-                    else [],
-                    "selected_targets": {str(idx): target_id} if selected else {},
-                    "source": source,
-                }
-                if signals:
-                    state["tool_signals"] = signals
-                _fit_source(state, questions, max_state_chars)
-                _add_history(state, questions, histories, max_state_chars)
-                with usage_stage(stage):
-                    return (
-                        await evaluate_decisions(
-                            self.jev, state=state, questions=questions
-                        )
-                    )[key]
-
-            evidence = (
-                _cited_evidence(draft, source_messages)
-                if self.compact_evidence and selected is None
-                else source_messages
-            )
-            if len(evidence) < len(source_messages):
-                answer = await adjudicate(evidence, "procedure_action_compact")
-                if answer.choice not in {"ADD_SUPPLEMENT", "ADD_TEMPORAL"}:
-                    answer = await adjudicate(
-                        source_messages, "procedure_action_fallback"
-                    )
-            else:
-                answer = await adjudicate(source_messages, "procedure_action")
+            state = {
+                **draft_state,
+                "current": [dict(selected, history_versions=[])] if selected else [],
+                "selected_targets": {str(idx): target_id} if selected else {},
+                "source": source_messages,
+            }
+            if signals:
+                state["tool_signals"] = signals
+            _fit_source(state, questions, max_state_chars)
+            _add_history(state, questions, histories, max_state_chars)
+            with usage_stage("procedure_action"):
+                answer = (
+                    await evaluate_decisions(self.jev, state=state, questions=questions)
+                )[key]
             action = answer.choice
             reason = action
             if action == "NEED_CONTEXT":

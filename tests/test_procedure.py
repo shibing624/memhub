@@ -8,13 +8,11 @@ dual-mode digest coverage through the public ``MemoryClient``.
 
 import asyncio
 import json
-import tempfile
 
 import httpx
 import pytest
 import respx
 from conftest import FakeEmbedService, FakeJev, FakeLLMClient
-from openai import APIConnectionError, RateLimitError
 
 from memhub import MemoryClient
 from memhub.coding.extractor import CodingMemoryExtractor
@@ -29,8 +27,7 @@ from memhub.coding.types import (
 )
 from memhub.coding.writer import _settle
 from memhub.config import Settings
-from memhub.errors import IdempotencyConflictError
-from memhub.providers.llm import LLMClient, LLMOutputTruncatedError
+from memhub.providers.llm import LLMClient
 from memhub.types import Layer
 
 CANDIDATE = {
@@ -138,293 +135,54 @@ CHAT_CANDIDATES = {
 }
 
 
-@pytest.mark.parametrize(("mode", "reuse_raw"), [("system1", False), ("dual", True)])
-async def test_combined_write_generates_both_candidate_sets_once(
-    tmp_storage, fake_embed, mode, reuse_raw
-):
-    jev = FakeJev({"scene": "CODING"})
-    c: MemoryClient
-
-    def generate(*, system, user):
-        assert '"chat"' in system and '"candidates"' in system
-        payload = json.loads(user)
-        assert payload["dialogue"] == [
-            {
-                "role": "user",
-                "content": "I always use uv, never pip. Fix the SDK transaction",
-            },
-            {"role": "assistant", "content": "Done: the publish path now locks first."},
-        ]
-        assert payload["tool_signals"] == [
-            {"seq": 0, "tool": "execute", "target": "pytest -q", "ok": True}
-        ]
-        assert all(
-            marker not in user
-            for marker in ("Host secret", "private notes", "tool-only output")
-        )
-        # The extractor is not called before durable, privacy-scrubbed evidence exists.
-        (raw,) = c.factory.vector.get_many({"layer": "L0_RAW"})
-        assert (
-            "Fix the SDK transaction" in raw.content
-            and "private notes" not in raw.content
-        )
-        return {"chat": CHAT_CANDIDATES, "candidates": [CANDIDATE]}
-
-    llm = FakeLLMClient({"json": generate})
-    c = client(
-        tmp_storage, fake_embed, jev, llm, mode=mode, procedure_combined_extraction=True
-    )
+@pytest.mark.parametrize("mode", ["system1", "dual"])
+async def test_scene_extraction_and_action_share_budgeted_procedure_dialogue(
+    tmp_storage, fake_embed, mode: str
+) -> None:
+    middle = "DETAILS RETAINED IN RAW AND CHAT"
     messages = trajectory("tool-only output")
+    user_text = messages[1]["content"]
     messages[1]["content"] += " <private>private notes</private>"
-    saved_raw = None
-    if reuse_raw:
-        saved_raw = await c.add_raw(
-            messages=coding_dialogue(messages),
-            user_id="u",
-            request_id="same",
-            workspace_id="/repo",
-        )
-    kwargs = {
-        "messages": messages,
-        "user_id": "u",
-        "request_id": "same",
-        "workspace_id": "/repo",
-        "branch": "main",
-        "tool_signals": [{"tool": "execute", "target": "pytest -q", "ok": True}],
-    }
-    first, overlapping_replay = await asyncio.gather(c.add(**kwargs), c.add(**kwargs))
-    assert overlapping_replay.extra_node_ids == first.extra_node_ids
-    assert first.scene == "coding" and first.commit_passed
-    if saved_raw is not None:
-        assert first.memory_id == saved_raw.memory_id
-    assert len(llm.calls) == len(scene_calls(jev)) == 1
-    (procedure_id,) = first.procedure_ids
-    (chat_id,) = [
-        node_id for node_id in first.extra_node_ids if node_id != procedure_id
+    messages[-1]["content"] += "a" * 300 + middle + "b" * 300
+    dialogue = [
+        {"role": "user", "content": user_text},
+        {"role": "assistant", "content": messages[-1]["content"]},
     ]
-    chat, procedure = [
-        c.factory.vector.get(node_id) for node_id in (chat_id, procedure_id)
-    ]
-    assert (
-        chat.kind == "fact" and chat.content == CHAT_CANDIDATES["facts"][0]["content"]
-    )
-    assert procedure.kind == PROCEDURE_KIND and procedure.tags == ["memhub/store.py"]
-    assert procedure.custom["procedure"]["workspace_id"] == "/repo"
-    assert procedure.custom["procedure"]["branch"] == "main"
-    assert (
-        chat.custom["source_ids"] == procedure.custom["source_ids"] == [first.memory_id]
-    )
-    if mode == "dual":
-        assert c.factory.cache.list_pending_s2_scopes()
-
-    replayed = await c.add(**kwargs)
-    assert (
-        replayed.memory_id == first.memory_id
-        and replayed.extra_node_ids == first.extra_node_ids
-    )
-    assert len(llm.calls) == len(scene_calls(jev)) == 1
-    with pytest.raises(IdempotencyConflictError):
-        await c.add(
-            **{
-                **kwargs,
-                "messages": [*messages, {"role": "user", "content": "Different input"}],
-            }
-        )
-    assert len(llm.calls) == len(scene_calls(jev)) == 1
-    await c.aclose()
-
-
-@pytest.mark.parametrize("failure", ["procedure_jev", "malformed_procedure", "scene"])
-async def test_combined_retry_keeps_the_already_committed_chat_plan(
-    tmp_storage, fake_embed, failure
-):
-    fail = True
-
-    def generate(*, system, user):
-        if '"chat"' not in system:
-            return {"candidates": [CANDIDATE]}
-        return {
-            "chat": CHAT_CANDIDATES,
-            "candidates": "wrong shape"
-            if fail and failure == "malformed_procedure"
-            else [CANDIDATE],
-        }
-
-    def decide(*, state, questions):
-        if fail and (
-            (failure == "procedure_jev" and "drafts" in state)
-            or (failure == "scene" and "scene" in questions)
-        ):
-            raise RuntimeError("JEV unavailable")
-        return {"scene": "CODING"}
-
-    llm = FakeLLMClient({"json": generate, "extract": CHAT_CANDIDATES})
-    jev = FakeJev(decide)
-    c = client(tmp_storage, fake_embed, jev, llm, procedure_combined_extraction=True)
-    kwargs = {"messages": trajectory(), "user_id": "u", "request_id": "first"}
-    with pytest.raises(
-        CodingDecisionError if failure == "malformed_procedure" else RuntimeError
-    ):
-        await c.add(**kwargs)
-    (raw,) = c.factory.vector.get_many({"layer": "L0_RAW"})
-    (chat,) = c.factory.vector.get_many({"kind": "fact"})
-    assert chat.custom["source_ids"] == [raw.node_id]
-    assert c.factory.vector.get_many({"kind": PROCEDURE_KIND}) == []
-    assert len(llm.calls) == 1
-
-    fail = False
-    # The same request_id in a different scope is a new, independent write.
-    other = await c.add(**{**kwargs, "user_id": "other"})
-    assert other.procedure_ids and other.memory_id != raw.node_id
-    assert len(llm.calls) == 2 and '"chat"' in llm.calls[-1]["system"]
-    retried = await c.add(**kwargs)
-    assert retried.memory_id == raw.node_id and chat.node_id in retried.extra_node_ids
-    assert retried.procedure_ids and len(llm.calls) == 3
-    assert (
-        '"chat"' not in llm.calls[-1]["system"]
-        and procedure_calls(llm)[-1] == llm.calls[-1]
-    )
-    await c.aclose()
-
-
-@pytest.mark.parametrize("source_ids", [None, [1, 1], [True], [-1], [4], ["1"]])
-async def test_combined_procedure_evidence_uses_only_valid_dialogue_indices(
-    tmp_storage, fake_embed, source_ids
-):
-    jev = FakeJev({"scene": "CODING"})
-    llm = FakeLLMClient(
-        {
-            "json": {
-                "chat": CHAT_CANDIDATES,
-                "candidates": [dict(CANDIDATE, source_message_ids=source_ids)],
-            }
-        }
-    )
+    budget = 180
+    jev = FakeJev({"scene": "CODING", "0:action": "ADD_SUPPLEMENT"})
+    llm = FakeLLMClient({"extract": CHAT_CANDIDATES, "json": {"candidates": [CANDIDATE]}})
     c = client(
-        tmp_storage,
-        fake_embed,
-        jev,
-        llm,
-        procedure_combined_extraction=True,
-        procedure_compact_evidence=True,
+        tmp_storage, fake_embed, jev, llm, mode=mode, procedure_source_max_chars=budget
     )
-    messages = [
-        *trajectory(),
-        {"role": "user", "content": "Add a title to my notes."},
-        {"role": "assistant", "content": "Suggested title: Transaction Patterns."},
-    ]
-    r = await c.add(messages=messages, user_id="u")
-    assert r.procedure_ids and len(llm.calls) == 1
-    dialogue = json.loads(llm.calls[0]["user"])["dialogue"]
-    (evidence,) = [
-        call["state"]["source"] for call in jev.calls if "0:action" in call["questions"]
-    ]
-    assert evidence == (dialogue[:2] if source_ids == [1, 1] else dialogue)
-    procedure = c.factory.vector.get(r.procedure_ids[0])
-    assert "source_message_ids" not in procedure.custom["procedure"]
+    r = await c.add(messages=messages, user_id="u", request_id="aligned")
+    assert r.scene == "coding" and r.commit_passed
+
+    chat_call, procedure_call = llm.calls
+    assert procedure_calls(llm) == [procedure_call]
+    (scene_call,) = scene_calls(jev)
+    (action_call,) = [call for call in jev.calls if "0:action" in call["questions"]]
+    source = json.loads(procedure_call["user"])
+    assert source == scene_call["state"]["messages"] == action_call["state"]["source"]
+    assert source == fit_dialogue(dialogue, budget)
+    assert sum(len(turn["content"]) for turn in source) <= budget
+    assert middle not in procedure_call["user"]
+
+    raw = c.factory.vector.get(r.memory_id)
+    assert raw.layer == Layer.L0_RAW
+    assert dialogue[1]["content"] in raw.content
+    assert middle in chat_call["user"]
+    omitted = ("Host secret", "private notes", "tool-only output")
+    for text in (raw.content, chat_call["user"], procedure_call["user"]):
+        assert not any(marker in text for marker in omitted)
+    assert messages[1]["content"].endswith("<private>private notes</private>")
+
+    (procedure_id,) = r.procedure_ids
+    (chat_id,) = set(r.extra_node_ids) - {procedure_id}
+    chat, procedure = c.factory.vector.get(chat_id), c.factory.vector.get(procedure_id)
+    assert chat.kind == "fact" and chat.content == CHAT_CANDIDATES["facts"][0]["content"]
+    assert procedure.kind == PROCEDURE_KIND
+    assert chat.custom["source_ids"] == procedure.custom["source_ids"] == [r.memory_id]
     await c.aclose()
-
-
-async def test_combined_empty_procedure_is_successful_and_replays(
-    tmp_storage, fake_embed
-):
-    jev = FakeJev({"scene": "CODING"})
-    llm = FakeLLMClient({"json": {"chat": CHAT_CANDIDATES, "candidates": []}})
-    c = client(tmp_storage, fake_embed, jev, llm, procedure_combined_extraction=True)
-    kwargs = {"messages": trajectory(), "user_id": "u", "request_id": "empty-procedure"}
-    first = await c.add(**kwargs)
-    second = await c.add(**kwargs)
-    assert first.success and first.scene == "coding" and first.commit_passed
-    assert first.extra_node_ids == second.extra_node_ids and not first.procedure_ids
-    assert len(llm.calls) == len(jev.calls) == 1
-    await c.aclose()
-
-
-@pytest.mark.parametrize(
-    "fallback",
-    [
-        "long_source",
-        "truncated_output",
-        "malformed_chat",
-        "invalid_gateway_json",
-        "connection_error",
-        "rate_limit",
-    ],
-)
-async def test_combined_fallback_preserves_ordinary_chat(
-    tmp_storage, fake_embed, fallback
-):
-    def procedure_generate(*, system, user):
-        if '"chat"' not in system:
-            return {"candidates": [CANDIDATE]}
-        if fallback == "malformed_chat":
-            return {"chat": {"facts": "wrong shape"}, "candidates": [CANDIDATE]}
-        if fallback == "truncated_output":
-            raise LLMOutputTruncatedError("combined response truncated")
-        if fallback == "invalid_gateway_json":
-            raise json.JSONDecodeError("invalid gateway response", "", 0)
-        request = httpx.Request("POST", "https://example.test/v1/chat/completions")
-        if fallback == "connection_error":
-            raise APIConnectionError(request=request)
-        assert fallback == "rate_limit"
-        raise RateLimitError(
-            "rate limited", response=httpx.Response(429, request=request), body=None
-        )
-
-    def chat_generate(*, system, user):
-        assert middle in user
-        return CHAT_CANDIDATES
-
-    middle = "IMPORTANT MIDDLE FACT"
-    messages = trajectory()
-    messages[1]["content"] += ("a" * 300) + middle + ("b" * 300)
-    jev = FakeJev({"scene": "CODING"})
-    llm = FakeLLMClient({"json": procedure_generate, "extract": chat_generate})
-    c = client(
-        tmp_storage,
-        fake_embed,
-        jev,
-        llm,
-        procedure_combined_extraction=True,
-        procedure_source_max_chars=180 if fallback == "long_source" else 1_000,
-    )
-    kwargs = {"messages": messages, "user_id": "u", "request_id": "fallback"}
-    r = await c.add(**kwargs)
-    assert r.scene == "coding" and r.commit_passed and len(r.procedure_ids) == 1
-    (chat_id,) = set(r.extra_node_ids) - set(r.procedure_ids)
-    chat = c.factory.vector.get(chat_id)
-    assert chat.content == CHAT_CANDIDATES["facts"][0]["content"]
-    assert chat.custom["source_ids"] == [r.memory_id]
-    replayed = await c.add(**kwargs)
-    assert replayed.extra_node_ids == r.extra_node_ids
-    assert len(llm.calls) == (2 if fallback == "long_source" else 3)
-    assert len(scene_calls(jev)) == 1
-    await c.aclose()
-
-
-async def test_combined_shares_scene_and_evidence_with_independent_path(
-    tmp_storage, fake_embed
-):
-    messages = trajectory()
-    messages[1]["content"] += " <private>private notes</private>"
-    observed = {}
-    for combined in (False, True):
-        with tempfile.TemporaryDirectory() as storage:
-            jev = FakeJev({"scene": "CODING"})
-            llm = FakeLLMClient(
-                {"json": {"chat": CHAT_CANDIDATES, "candidates": [CANDIDATE]}}
-            )
-            c = client(
-                storage, fake_embed, jev, llm, procedure_combined_extraction=combined
-            )
-            await c.add(messages=messages, user_id="u", request_id="aligned")
-            observed[combined] = (
-                scene_calls(jev)[0]["state"],
-                json.loads(llm.calls[0]["user"])["dialogue"] if combined else None,
-            )
-            await c.aclose()
-    assert observed[True][0] == observed[False][0]
-    assert observed[True][1] == observed[False][0]["messages"]
 
 
 async def test_procedures_are_a_separate_search_group(tmp_storage, fake_embed):
@@ -462,15 +220,10 @@ async def test_lexical_route_finds_exact_error_strings(tmp_storage, fake_embed):
     await c.aclose()
 
 
-@pytest.mark.parametrize("combined", [False, True])
-async def test_chat_scene_judgement_stores_no_procedure(
-    tmp_storage, fake_embed, combined
-):
+async def test_chat_scene_judgement_stores_no_procedure(tmp_storage, fake_embed):
     jev = FakeJev({"scene": "CHAT"})
     llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
-    c = client(
-        tmp_storage, fake_embed, jev, llm, procedure_combined_extraction=combined
-    )
+    c = client(tmp_storage, fake_embed, jev, llm)
     r = await c.add(messages=trajectory(), user_id="u", request_id="r1")
     assert r.scene == "chat" and r.procedure_ids == [] and r.extra_node_ids
     assert len(llm.calls) == len(scene_calls(jev)) == 1 and procedure_calls(llm) == []
@@ -478,12 +231,9 @@ async def test_chat_scene_judgement_stores_no_procedure(
     await c.aclose()
 
 
-@pytest.mark.parametrize("combined", [False, True])
-async def test_plain_chat_never_asks_the_scene_question(
-    tmp_storage, fake_embed, combined
-):
+async def test_plain_chat_never_asks_the_scene_question(tmp_storage, fake_embed):
     jev = FakeJev()
-    c = client(tmp_storage, fake_embed, jev, procedure_combined_extraction=combined)
+    c = client(tmp_storage, fake_embed, jev)
     r = await c.add(messages=[{"role": "user", "content": "I like tea"}], user_id="u")
     assert r.scene == "chat" and scene_calls(jev) == []
     await c.aclose()
@@ -501,18 +251,15 @@ async def test_disabled_procedures_leave_tool_turns_to_the_chat_path(
     await c.aclose()
 
 
-@pytest.mark.parametrize("combined", [False, True])
 async def test_override_retires_head_and_search_bridges_to_current(
-    tmp_storage, fake_embed, combined
+    tmp_storage, fake_embed
 ):
     jev = FakeJev({"scene": "CODING"})
-    llm = FakeLLMClient({"json": {"chat": {}, "candidates": [CANDIDATE]}})
-    c = client(
-        tmp_storage, fake_embed, jev, llm, procedure_combined_extraction=combined
-    )
+    llm = FakeLLMClient({"json": {"candidates": [CANDIDATE]}})
+    c = client(tmp_storage, fake_embed, jev, llm)
     head = (await c.add(messages=trajectory(), user_id="u")).procedure_ids[0]
 
-    llm.responses["json"] = {"chat": {}, "candidates": [OVERRIDE]}
+    llm.responses["json"] = {"candidates": [OVERRIDE]}
     jev.responses = {"scene": "CODING", "0:target": head, "0:action": "ADD_OVERRIDE"}
     r = await c.add(messages=trajectory("WAL mode fixed it"), user_id="u")
     new = r.procedure_ids[0]
@@ -639,16 +386,12 @@ async def test_heads_outside_the_version_boundary_are_never_offered(
     await c.aclose()
 
 
-@pytest.mark.parametrize("combined", [False, True])
 @pytest.mark.parametrize("action,latest", [("DELETE", False), ("SKIP", True)])
 async def test_delete_archives_and_skip_keeps_the_head(
-    tmp_storage, fake_embed, action, latest, combined
+    tmp_storage, fake_embed, action, latest
 ):
     jev = FakeJev({"scene": "CODING"})
-    llm = FakeLLMClient({"json": {"chat": {}, "candidates": [CANDIDATE]}})
-    c = client(
-        tmp_storage, fake_embed, jev, llm, procedure_combined_extraction=combined
-    )
+    c = client(tmp_storage, fake_embed, jev)
     head = (await c.add(messages=trajectory(), user_id="u")).procedure_ids[0]
     jev.responses = {"scene": "CODING", "0:target": head, "0:action": action}
     r = await c.add(messages=trajectory(), user_id="u")
@@ -688,27 +431,48 @@ async def test_same_request_id_replays_without_model_calls(tmp_storage, fake_emb
     await c.aclose()
 
 
-async def test_generation_failure_keeps_the_trajectory_and_retry_completes(
+async def test_generation_failure_keeps_committed_chat_and_retry_completes(
     tmp_storage, fake_embed
-):
-    state = {"fail": True}
+) -> None:
+    fail = True
 
-    def generate(**kwargs):
-        if state["fail"]:
+    def generate(**_kwargs) -> dict:
+        if fail:
             raise RuntimeError("generator unavailable")
         return {"candidates": [CANDIDATE]}
 
     jev = FakeJev({"scene": "CODING"})
-    c = client(tmp_storage, fake_embed, jev, FakeLLMClient({"json": generate}))
+    llm = FakeLLMClient({"extract": CHAT_CANDIDATES, "json": generate})
+    c = client(tmp_storage, fake_embed, jev, llm)
+    kwargs = {"messages": trajectory(), "user_id": "u", "request_id": "t1"}
     with pytest.raises(RuntimeError, match="generator unavailable"):
-        await c.add(messages=trajectory(), user_id="u", request_id="t1")
-    raws = c.factory.vector.get_many({"layer": "L0_RAW"})
-    assert len(raws) == 1 and "Fix the SDK transaction" in raws[0].content
+        await c.add(**kwargs)
+    (raw,) = c.factory.vector.get_many({"layer": "L0_RAW"})
+    (chat,) = c.factory.vector.get_many({"kind": "fact"})
+    assert "Fix the SDK transaction" in raw.content
+    assert chat.content == CHAT_CANDIDATES["facts"][0]["content"]
+    assert chat.custom["source_ids"] == [raw.node_id]
     assert c.factory.vector.get_many({"kind": PROCEDURE_KIND}) == []
+    assert len(llm.calls) == 2 and procedure_calls(llm) == llm.calls[1:]
 
-    state["fail"] = False
-    r = await c.add(messages=trajectory(), user_id="u", request_id="t1")
-    assert r.memory_id == raws[0].node_id and len(r.procedure_ids) == 1
+    fail = False
+    judge_calls_before_retry = len(jev.calls)
+    r = await c.add(**kwargs)
+    (procedure_id,) = r.procedure_ids
+    assert r.memory_id == raw.node_id and r.commit_passed
+    assert set(r.extra_node_ids) == {chat.node_id, procedure_id}
+    assert len(llm.calls) == 3 and procedure_calls(llm) == llm.calls[1:]
+    assert [set(call["questions"]) for call in jev.calls[judge_calls_before_retry:]] == [
+        {"scene"},
+        {"0:action"},
+    ]
+
+    calls = (len(llm.calls), len(jev.calls))
+    replayed = await c.add(**kwargs)
+    assert replayed.memory_id == r.memory_id
+    assert replayed.extra_node_ids == r.extra_node_ids
+    assert replayed.procedure_ids == r.procedure_ids
+    assert (len(llm.calls), len(jev.calls)) == calls
     await c.aclose()
 
 

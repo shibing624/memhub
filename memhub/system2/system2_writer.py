@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 
-from memhub.agent.mem_agent import ChatExtraction
 from memhub.providers.usage import usage_stage
 from memhub.registry import ComponentFactory
 from memhub.sdk_models import ChatMessage
@@ -35,7 +34,6 @@ class System2Writer:
         workspace_remote: str | None = None,
         tool_signals: list[dict] | None = None,
         assistant_models: list[str] | None = None,
-        extract_chat: ChatExtraction | None = None,
     ) -> WriterOutcome:
         result = await self.inner.write(
             content=content,
@@ -50,7 +48,6 @@ class System2Writer:
             workspace_remote=workspace_remote,
             tool_signals=tool_signals,
             assistant_models=assistant_models,
-            extract_chat=extract_chat,
         )
         if result.commit_passed:
             self.factory.cache.enqueue_s2_task(
