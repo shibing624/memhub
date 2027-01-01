@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2612.30884"><img src="https://img.shields.io/badge/arXiv-2612.30884-b31b1b.svg" alt="arXiv:2612.30884" /></a>
   <a href="https://huggingface.co/papers/2612.30884"><img src="https://img.shields.io/badge/HF%20Papers-Daily%20Papers-ffd21e.svg" alt="Hugging Face Daily Papers" /></a>
+  <a href="https://paperswithcode.co/api/v1/papers/2612.30884/leaderboard-badge-link?eval=54196"><img src="https://paperswithcode.co/api/v1/papers/2612.30884/leaderboard-badge.svg?eval=54196&live=1" alt="Papers with Code: SOTA on LongMemEval" /></a>
   <a href="https://badge.fury.io/py/memhub"><img src="https://badge.fury.io/py/memhub.svg" alt="PyPI version" /></a>
   <a href="https://github.com/shibing624/memhub/stargazers"><img src="https://img.shields.io/github/stars/shibing624/memhub?style=flat&color=yellow" alt="GitHub stars" /></a>
   <a href="https://github.com/shibing624/memhub/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
@@ -24,7 +25,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a> | <a href="https://arxiv.org/abs/2612.30884">arXiv</a> | <a href="https://arxiv.org/pdf/2612.30884">Paper PDF</a>
+  <a href="https://github.com/shibing624/memhub/blob/main/README.md">简体中文</a> | English | <a href="https://shibing624.github.io/memhub">Documentation</a> | <a href="https://arxiv.org/abs/2612.30884">arXiv</a> | <a href="https://arxiv.org/pdf/2612.30884">Paper PDF</a> | <a href="https://paperswithcode.co/paper/2612.30884">Papers with Code</a>
 </p>
 
 <p align="center">
@@ -134,7 +135,7 @@ Evaluated from empty stores using **Qwen3.8-27B** and **bge-m3** across all syst
 
 - **Large-Scale Production Validation**: In a two-week online A/B test on a deployed advertising support assistant, versioned memory raised satisfactory replies from `64.2%` to **`72.8%` (+13.4%)**, cut outdated-fact answers by **`−79.8%`**, repeated questions by **`−58.8%`**, and human handoffs by **`−9.2%`**, at a **`38 ms`** median memory read (and achieved **`93.70%`** completeness / **`0.46%`** stale rate on the 540-question cross-day benchmark).
 
-> Full online A/B metrics, 540-question cross-day results, ablations, and ingestion throughput are in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) and our paper [arXiv:2612.30884](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884)).
+> Full online A/B metrics, 540-question cross-day results, ablations, and ingestion throughput are in [docs/benchmarks.md](https://github.com/shibing624/memhub/blob/main/docs/benchmarks.md) and our paper [arXiv:2612.30884](https://arxiv.org/abs/2612.30884) ([PDF](https://arxiv.org/pdf/2612.30884)). The public LongMemEval leaderboard is on [Papers with Code](https://paperswithcode.co/benchmark/longmemeval?task=long-context&eval=54196) (currently **88.2%**, rank 1).
 
 ### 2. End-to-End CLI Host Evaluation
 

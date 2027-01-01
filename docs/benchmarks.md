@@ -1,6 +1,6 @@
 # 评测与论文实验数据
 
-> 技术论文：[*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（arXiv:2612.30884，[PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884)）。
+> 技术论文：[*Remembering What Still Holds: Deploying Versioned Memory for Advertiser Support*](https://arxiv.org/abs/2612.30884)（arXiv:2612.30884，[PDF](https://arxiv.org/pdf/2612.30884) · [HF Daily Papers](https://huggingface.co/papers/2612.30884) · [Papers with Code](https://paperswithcode.co/paper/2612.30884)）。
 
 一句话：**同一套读写框架与 27B 模型下，写时版本化记忆（Write-Time Versioning + `MEMJEV`）在两周生产 A/B 实验、540 题跨天业务基准 Ad-MemBench 以及 LoCoMo / LongMemEval-S / PersonaMem-v2 三项公开全量基准上均取得最优表现。**
 
@@ -79,6 +79,8 @@
 | Mem0 2.2.1 | 69.61% | 69.72% | 69.00% | — | 49.90% |
 
 *注：1) LoCoMo 使用全部 1,540 道非对抗题，其中 1,232 题为读取配置调参外完全留出集（question-level held-out）；2) LongMemEval-S 公共子集为 100 题（含 27 multi-session、27 temporal、15 knowledge-update、14 single-session-user、11 single-session-assistant、6 preference，含 5 拒答），Mem0 / Hy-Memory 未在全量 500 题上运行；3) PersonaMem-v2 为 40 个 persona 的全部 964 道选择题（关闭带日期原文片段时 memhub 为 49.90%）。*
+
+LongMemEval-S 全量 **88.20%** 已收录到 [Papers with Code LongMemEval 排行榜](https://paperswithcode.co/benchmark/longmemeval?task=long-context&eval=54196)（展示为 88.2，当前第 1）。论文页：[paperswithcode.co/paper/2612.30884](https://paperswithcode.co/paper/2612.30884)。
 
 ---
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **README / 文档增加 Papers with Code LongMemEval 链接**：页眉加入 live SOTA 徽章，并链到 [论文页](https://paperswithcode.co/paper/2612.30884) 与 [LongMemEval 排行榜](https://paperswithcode.co/benchmark/longmemeval?task=long-context&eval=54196)（MemHub 88.2，当前第 1）。
+
 ## [0.2.7] — 2027-01-01
 
 - **提问注入预算下调，项目视图改为按需文件**：`hub_inject_max_chars` 默认从 `3000` 降到 `1000`，`hub_inject_max_lines` 默认从 `120` 降到 `40`。`hub_inline_project_view` 默认 `false`：完整项目视图原子写入 `~/.memhub/project-views/`，注入块只留一行指针（按需 `read_file` 或 `memory_search` / `memory_list`）。需要把视图正文直接打进上下文时，设 `hub_inline_project_view: true`。
